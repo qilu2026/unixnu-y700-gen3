@@ -483,8 +483,8 @@ def video_failures(files, entries):
     return failures
 
 
-TOUCH_FILE = 'firmware/novatek_ts_csot_fw.bin'
-TOUCH_SHA256 = '25618d5c50935b0b76bb13337628511cee795a8ca24c3c836684975f29fb7ae7'
+TOUCH_FILE = 'firmware/novatek_ts_boe_fw.bin'
+TOUCH_SHA256 = '9397719683cf6acd6cf4c16888f516ed0209e3d6866baeff9e3151deb9caa61d'
 
 
 def touch_failures(files, required):

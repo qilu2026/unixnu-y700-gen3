@@ -32,8 +32,8 @@ NET_HEADERS_GIT = 'https://github.com/apple-oss-distributions/IONetworkingFamily
 HID_FIXTURE = f'hid-device-{BUILD}.json'
 HID_INIT = '__GLOBAL__sub_I_Pointer.cpp'
 HID_FAMILY = ('IOHIDDevice',)
-TOUCH_FIRMWARE = ('.cache/firmware/novatek/novatek_ts_csot_fw.bin', 196608,
-                  '25618d5c50935b0b76bb13337628511cee795a8ca24c3c836684975f29fb7ae7')
+TOUCH_FIRMWARE = ('.cache/firmware/novatek/novatek_ts_boe_fw.bin', 196608,
+                  '9397719683cf6acd6cf4c16888f516ed0209e3d6866baeff9e3151deb9caa61d')
 KERNEL_TEXT = ('d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9',
                0xfffffe000ba90000, 0xfffffe000c4a0000)
 DRIVER = ('NativeLegacyDisplay.cpp', 'NativeLegacyRequest.h', 'NativeGpuTrace.h', 'NativeGOPWire.h',
@@ -872,7 +872,7 @@ def main():
     touch_flags = ['-DTB321FU_TOUCH_ADDON=1'] if local_addon else []
     if not local_addon:
         require(touch_image.is_file() and touch_image.stat().st_size == TOUCH_FIRMWARE[1] and
-                sha(touch_image) == TOUCH_FIRMWARE[2], f'{touch_image} is not the tablet\'s own novatek_ts_csot_fw.bin')
+                sha(touch_image) == TOUCH_FIRMWARE[2], f'{touch_image} is not the tablet\'s own novatek_ts_boe_fw.bin')
         touch_blob = hid_out / 'TouchFirmware.c'
         touch_blob.write_text('#include <stdint.h>\nconst uint32_t native_touch_firmware_size = %d;\n'
                               '__attribute__((section("__DATA,__firmware"))) const uint8_t native_touch_firmware[%d] = {%s};\n' %
@@ -966,7 +966,7 @@ def main():
     gpu, metal = out / 'Gpu.o', out / 'Metal.o'
     compile_source(build, target, record, gpu_source, gpu, gpu_includes, touch_flags)
     if local_addon:
-        require(TOUCH_FIRMWARE[2].encode() in gpu.read_bytes() and b'firmware/novatek_ts_csot_fw.bin' in gpu.read_bytes(),
+        require(TOUCH_FIRMWARE[2].encode() in gpu.read_bytes() and b'firmware/novatek_ts_boe_fw.bin' in gpu.read_bytes(),
                 'touch firmware identity missing from the add-on reader')
     compile_source(build, target, record, metal_source, metal, gpu_includes)
     tasks_source, tasks = device / 'package/Tasks.c', out / 'Tasks.o'

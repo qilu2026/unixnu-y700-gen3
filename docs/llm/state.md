@@ -115,10 +115,10 @@ from git: `git checkout -- README.md porting.toml`, and compare `patches/unixnu`
 
 ## Fork build note, 2027-01-01
 
-This branch selects ZUXOS 1.5.10.184 GPU and CSOT firmware by size and SHA-256.
+This branch selects ZUXOS 1.5.10.184 GPU and BOE firmware by size and SHA-256.
 The source is the Nothing1024 manifest linked in WHAT-WORKS.md. No firmware bytes are included.
 Retain the original boot DTB checks and verify the panel variant before any device operation.
 
 The optional cloud build uses the stock empty sensor registry and reads touch firmware from
-`firmware/novatek_ts_csot_fw.bin` in the local add-on. Size, permissions and the original full digest
+`firmware/novatek_ts_boe_fw.bin` in the local add-on. Size, permissions and the original full digest
 are checked before use. Keep the firmware off GitHub. No tablet test of this build has been run.

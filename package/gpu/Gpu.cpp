@@ -1297,9 +1297,9 @@ static bool addonFind(const uint8_t *&addon, uint64_t &bytes, uint32_t &entries)
 extern "C" uint8_t *tb321fu_read_touch_image(void);
 extern "C" uint8_t *tb321fu_read_touch_image(void)
 {
-    static constexpr char name[] __attribute__((used)) = "firmware/novatek_ts_csot_fw.bin";
+    static constexpr char name[] __attribute__((used)) = "firmware/novatek_ts_boe_fw.bin";
     const Pin pin = {name, sizeof(name), 0644, 196608,
-                     "25618d5c50935b0b76bb13337628511cee795a8ca24c3c836684975f29fb7ae7",
+                     "9397719683cf6acd6cf4c16888f516ed0209e3d6866baeff9e3151deb9caa61d",
                      "touch firmware absent", "touch firmware mismatch"};
     const uint8_t *addon = nullptr;
     uint8_t *image = nullptr;
