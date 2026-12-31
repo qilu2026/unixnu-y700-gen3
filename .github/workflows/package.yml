@@ -5,6 +5,11 @@ name: package
 on:
   workflow_dispatch:
     inputs:
+      part:
+        description: Select an independent build. Graphics includes the trust cache.
+        type: choice
+        options: [kernel, graphics, both]
+        default: kernel
       recipient:
         description: One age 1.4 public recipient (age1pq1...). Never supply a private key.
         type: string
@@ -19,8 +24,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: package-${{ github.ref }}
-  cancel-in-progress: true
+  group: package-${{ inputs.part }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
@@ -30,6 +35,7 @@ env:
 
 jobs:
   kernel:
+    name: ${{ inputs.part }}
     runs-on: macos-26-intel
     timeout-minutes: 180
     steps:
@@ -58,11 +64,26 @@ jobs:
           git -C UniXNU/drivers/AppleKeyStoreState fetch --depth=1 origin "$aks"
           git -C UniXNU/drivers/AppleKeyStoreState checkout --detach "$aks"
           python3 device/scripts/cloud-patches.py . --group kernel --apply
-      - name: tools
+      - name: Install prebuilt LLVM 22 and device-tree tools
+        timeout-minutes: 10
+        env:
+          PART: ${{ inputs.part }}
+          MAMBA_ROOT_PREFIX: ${{ runner.temp }}/mamba
         run: |
           set -euo pipefail
-          brew install dtc llvm lld cmake mtools glslang ninja
-          brew list --versions dtc llvm lld cmake mtools glslang ninja
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL -o micromamba https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-osx-64
+          echo '0d6a447ffb45a422089b10da0ee284a975e3c511e8445d561ce527626c542324  micromamba' | shasum -a 256 -c
+          chmod +x micromamba
+          deps=(llvm-tools=22.1.8 lld=22.1.8 clang=22.1.8 dtc=1.7.2)
+          if [[ "$PART" != kernel ]]; then deps+=(glslang=16.1.0); fi
+          ./micromamba create -y --no-rc -p "$RUNNER_TEMP/host" -c conda-forge "${deps[@]}"
+          echo "$RUNNER_TEMP/host/bin" >> "$GITHUB_PATH"
+          for t in llvm-nm llvm-objcopy llvm-ar ld.lld clang dtc; do
+            test -x "$RUNNER_TEMP/host/bin/$t" || { echo "missing $t"; exit 1; }
+          done
+          "$RUNNER_TEMP/host/bin/llvm-nm" --version
+          df -h .
       - name: age
         env:
           AGE_VERSION: 1.4.0
@@ -85,6 +106,7 @@ jobs:
           ./unixnu fetch -D ../device --os "$OS_PROFILE"
           ./unixnu fetch ShengUfsPort -D ../device --os "$OS_PROFILE"
       - name: NativeMetal
+        if: inputs.part != 'kernel'
         run: |
           set -euo pipefail
           pin() {
@@ -96,6 +118,7 @@ jobs:
           python3 device/scripts/cloud-patches.py . --group metal --apply
           git -C NativeMetal diff --stat
       - name: Mesa
+        if: inputs.part != 'kernel'
         working-directory: UniXNU
         env:
           MAKEFLAGS: -j4
@@ -152,6 +175,7 @@ jobs:
               print(f'{name}: {path.stat().st_size} bytes, sha256 {hashlib.sha256(path.read_bytes()).hexdigest()}')
           PY
       - name: Metal bundle
+        if: inputs.part != 'kernel'
         run: |
           set -euo pipefail
           rust='import sys, tomllib; value = tomllib.load(open("device/upstream.toml", "rb"))["rust"][sys.argv[1]]'
@@ -178,7 +202,7 @@ jobs:
                                     **kwargs).stdout
           sdk = Path(run('xcrun', '--sdk', 'macosx', '--show-sdk-path').strip())
           cc, cxx = (run('xcrun', '--sdk', 'macosx', '--find', tool).strip() for tool in ('clang', 'clang++'))
-          llvm = Path(run('brew', '--prefix', 'llvm').strip()) / 'bin'
+          llvm = Path(os.environ['RUNNER_TEMP']) / 'host/bin'
           triple = 'arm64e-apple-macos27.0'
           headers = [header for header in (sdk / 'usr/include/c++/v1/__atomic/atomic_sync.h',
                                            Path(cxx).parents[1] / 'include/c++/v1/__atomic/atomic_sync.h')
@@ -326,6 +350,7 @@ jobs:
           print(json.dumps(report, indent=2))
           PY
       - name: trust cache
+        if: inputs.part != 'kernel'
         working-directory: UniXNU
         run: |
           set -euo pipefail
@@ -452,6 +477,7 @@ jobs:
             metal-bundle.tar.age metal-bundle.json.age > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: inputs.part != 'kernel'
         with:
           name: trustcache
           retention-days: 3
@@ -465,12 +491,12 @@ jobs:
             out/trustcache/metal-bundle.json.age
             out/trustcache/SHA256SUMS
       - name: kernel
+        if: inputs.part != 'graphics'
         working-directory: UniXNU
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
           ./unixnu build kernel -D ../device --os "$OS_PROFILE"
           work=$(./unixnu status --json -D ../device --os "$OS_PROFILE" | python3 -c 'import json, sys; print(json.load(sys.stdin)["output"])')
           mkdir -p ../out/kernel
@@ -488,6 +514,7 @@ jobs:
             source-storage.json.age > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: inputs.part != 'graphics'
         with:
           name: kernel
           retention-days: 3
@@ -501,7 +528,7 @@ jobs:
             out/kernel/source-storage.json.age
             out/kernel/SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
+        if: always() && inputs.part != 'graphics'
         with:
           name: kernel-logs
           retention-days: 3
