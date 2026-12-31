@@ -483,7 +483,20 @@ def video_failures(files, entries):
     return failures
 
 
-def shim_failures(addon, trust, logs=False, firmware=(), metal=False, awake=False):
+TOUCH_FILE = 'firmware/novatek_ts_csot_fw.bin'
+TOUCH_SHA256 = 'd668c0cdc69dccb007db8eab4a70ff003fb0e400284760731edd5b737203f5d5'
+
+
+def touch_failures(files, required):
+    if TOUCH_FILE not in files:
+        return [f'missing local {TOUCH_FILE}'] if required else []
+    mode, blob = files.pop(TOUCH_FILE)
+    if mode != 0o644 or len(blob) != 196608 or hashlib.sha256(blob).hexdigest() != TOUCH_SHA256:
+        return [f'invalid size, permissions or SHA-256 for {TOUCH_FILE}']
+    return []
+
+
+def shim_failures(addon, trust, logs=False, firmware=(), metal=False, awake=False, touch=False):
     files = addon_files(addon)
     if files is None:
         return ['the GPU addon is no NGPUADD2 file whose header, entries and size agree'], None
@@ -498,6 +511,7 @@ def shim_failures(addon, trust, logs=False, firmware=(), metal=False, awake=Fals
         return [f'the GPU addon holds {bundled}, which only stages {METAL_NAMED} take'], None
     entries = trust_entries(trust)
     failures = account_failures(files) + wifi_failures(files, entries) + sound_failures(files) + speaker_failures(files, entries) + video_failures(files, entries) + (bundle_failures(files, entries) if metal else [])
+    failures += touch_failures(files, touch)
     others = sorted(name for name in files if not name.startswith(BUNDLES))
     taken = [sorted([SHIM, *pinned, *held, *woken]) for held in ([*LOGS], *([] if logs else [[]]))
              for woken in ([*AWAKE], *([] if awake else [[]]))]
@@ -667,7 +681,9 @@ def main():
             else:
                 found, shim = shim_failures(addon.read_bytes(), trust.read_bytes(), args.stage in LOG_STAGES,
                                             firmware=FIRMWARE_STAGES.get(args.stage, ()),
-                                            metal=args.stage in METAL_STAGES, awake=args.stage in AWAKE_STAGES)
+                                            metal=args.stage in METAL_STAGES, awake=args.stage in AWAKE_STAGES,
+                                            touch=bool(prepared and prepared.get('touch_addon')) and
+                                            any('tb321fu-touch=4' in e['args'].split() for e in entries))
                 policies += found
         inputs = {}
         for key, name in INPUTS.items():

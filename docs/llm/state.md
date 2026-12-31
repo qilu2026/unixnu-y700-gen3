@@ -112,3 +112,9 @@ it sets the safety timer, and the tablet would restart then.
 The author's copy script fills this repository from working folders and overwrites `README.md` and `porting.toml` with the older ones from there. After it ran, take these back
 from git: `git checkout -- README.md porting.toml`, and compare `patches/unixnu`. In `lab/args.sh` and
 `scripts/check-tb321fu-payload.py` only the mention of `docs/PORT-REFERENCE.md` differs. Look for home network addresses in `lab/` afterwards.
+
+## Fork build note, 2027-01-01
+
+The optional cloud build uses the stock empty sensor registry and reads touch firmware from
+`firmware/novatek_ts_csot_fw.bin` in the local add-on. Size, permissions and the original full digest
+are checked before use. Keep the firmware off GitHub. No tablet test of this build has been run.

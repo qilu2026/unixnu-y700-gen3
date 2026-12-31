@@ -1,5 +1,9 @@
 # What works on this tablet, and how
 
+**Fork note, 2027-01-01.** All hardware observations below refer to the upstream author's tablet.
+Cloud builds with TB321FU_TOUCH_ADDON=1 read the pinned Novatek firmware from the local add-on.
+No device test has been performed for this variant. The empty sensor registry used for CI cannot establish sensor functionality.
+
 Lenovo Legion Tab Y700 Gen 3 (TB321FU, "kirby"), 12 GB / 256 GB, stock Android 15 (ZUI 17.0.12.136), boot loader
 unlocked, slot a. macOS 27.3 (26C5035r). State of 2026-12-31. "Works" means tried on the tablet, not only built.
 

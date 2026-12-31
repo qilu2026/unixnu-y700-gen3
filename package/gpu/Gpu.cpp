@@ -1290,6 +1290,28 @@ static bool addonFind(const uint8_t *&addon, uint64_t &bytes, uint32_t &entries)
     return found;
 }
 
+#if defined(TB321FU_TOUCH_ADDON)
+// Use the same size, mode and complete SHA-256 checks as the GPU firmware.
+// Ownership passes to the touch worker for the entire lifetime of its chip state.
+extern "C" uint8_t *tb321fu_read_touch_image(void);
+extern "C" uint8_t *tb321fu_read_touch_image(void)
+{
+    static constexpr char name[] __attribute__((used)) = "firmware/novatek_ts_csot_fw.bin";
+    const Pin pin = {name, sizeof(name), 0644, 196608,
+                     "d668c0cdc69dccb007db8eab4a70ff003fb0e400284760731edd5b737203f5d5",
+                     "touch firmware absent", "touch firmware mismatch"};
+    const uint8_t *addon = nullptr;
+    uint8_t *image = nullptr;
+    uint64_t bytes = 0;
+    uint32_t count = 0;
+    if (!addonFind(addon, bytes, count) || bytes > (64ull << 20) || count > 4096 ||
+        firmwareRead(addon, bytes, count, pin, image) != nullptr) {
+        return nullptr;
+    }
+    return image;
+}
+#endif
+
 static bool firmwareBlocks(bool load)
 {
     for (uint32_t at = 0; at < kFirmwareBytes;) {

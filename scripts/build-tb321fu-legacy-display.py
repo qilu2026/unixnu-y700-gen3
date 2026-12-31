@@ -868,28 +868,34 @@ def main():
     pointer_late = hid_out / 'Pointer.late.o'
     run([objcopy, '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol={HID_INIT}', pointer_object, pointer_late])
     touch_image = device / TOUCH_FIRMWARE[0]
-    require(touch_image.is_file() and touch_image.stat().st_size == TOUCH_FIRMWARE[1] and
-            sha(touch_image) == TOUCH_FIRMWARE[2], f'{touch_image} is not the tablet\'s own novatek_ts_csot_fw.bin')
-    touch_blob = hid_out / 'TouchFirmware.c'
-    touch_blob.write_text('#include <stdint.h>\nconst uint32_t native_touch_firmware_size = %d;\n'
-                          '__attribute__((section("__DATA,__firmware"))) const uint8_t native_touch_firmware[%d] = {%s};\n' %
-                          (TOUCH_FIRMWARE[1], TOUCH_FIRMWARE[1], ','.join(map(str, touch_image.read_bytes()))))
+    local_addon = os.environ.get('TB321FU_TOUCH_ADDON') == '1'
+    touch_flags = ['-DTB321FU_TOUCH_ADDON=1'] if local_addon else []
+    if not local_addon:
+        require(touch_image.is_file() and touch_image.stat().st_size == TOUCH_FIRMWARE[1] and
+                sha(touch_image) == TOUCH_FIRMWARE[2], f'{touch_image} is not the tablet\'s own novatek_ts_csot_fw.bin')
+        touch_blob = hid_out / 'TouchFirmware.c'
+        touch_blob.write_text('#include <stdint.h>\nconst uint32_t native_touch_firmware_size = %d;\n'
+                              '__attribute__((section("__DATA,__firmware"))) const uint8_t native_touch_firmware[%d] = {%s};\n' %
+                              (TOUCH_FIRMWARE[1], TOUCH_FIRMWARE[1], ','.join(map(str, touch_image.read_bytes()))))
     c_input = json.loads((tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json')
                          .read_text().strip().rstrip(','))
     spi = tree / 'drivers/QcomGeniSpi'
     if not spi.exists():
         spi = (tree / 'components.toml').resolve().parent / 'drivers/QcomGeniSpi'
     touch_includes = ['-I', str(package), '-I', str(package / 'novatek'), '-I', str(spi)]
-    touch_sources = [package / 'TouchChip.c', package / 'novatek/NvtProtocol.c', spi / 'GeniSpi.c', touch_blob]
+    touch_sources = [package / 'TouchChip.c', package / 'novatek/NvtProtocol.c', spi / 'GeniSpi.c']
+    if not local_addon:
+        touch_sources.append(touch_blob)
     touch_objects = [hid_out / f'{path.stem}.o' for path in touch_sources]
     for touch_source, touch_object in zip(touch_sources, touch_objects):
         compile_source(build, target, c_input, touch_source, touch_object, touch_includes)
     touch_probe = hid_out / 'Touch.o'
-    compile_source(build, target, record, package / 'Touch.cpp', touch_probe, [*touch_includes, *includes])
+    compile_source(build, target, record, package / 'Touch.cpp', touch_probe, [*touch_includes, *includes], touch_flags)
     input_objects = [pointer_late, *assemble(target, sdk, hid_out, 'hid', hid_bindings), *touch_objects, touch_probe]
     passed(f'input: Pointer.cpp against {HID_FIXTURE}, {hid_slots} IOHIDDevice entries signed with the original '
            f'diversities, {len(hid_bindings)} original bindings, the device of {hid_abi["instance_size"]} bytes; fixtures '
-           'with ' + ', '.join(hid_reds) + ' refused; Touch.cpp with GeniSpi.c, NvtProtocol.c and the pinned firmware')
+           'with ' + ', '.join(hid_reds) + ' refused; Touch.cpp with GeniSpi.c, NvtProtocol.c and pinned firmware ' +
+           ('from the local add-on' if local_addon else 'embedded'))
     kit = tree / 'kits/ArmSmmu4K'
     kit_sources = [kit / f'{name}.c' for name in KIT]
     require(all(path.is_file() for path in kit_sources) and (kit / 'LICENSE').is_file(),
@@ -958,7 +964,10 @@ def main():
          tree / 'build/native-gop-presenter/NativeGOPPresenter.o', gop_late])
     gpu_source, metal_source = device / 'package/gpu/Gpu.cpp', device / 'package/gpu/Metal.cpp'
     gpu, metal = out / 'Gpu.o', out / 'Metal.o'
-    compile_source(build, target, record, gpu_source, gpu, gpu_includes)
+    compile_source(build, target, record, gpu_source, gpu, gpu_includes, touch_flags)
+    if local_addon:
+        require(TOUCH_FIRMWARE[2].encode() in gpu.read_bytes() and b'firmware/novatek_ts_csot_fw.bin' in gpu.read_bytes(),
+                'touch firmware identity missing from the add-on reader')
     compile_source(build, target, record, metal_source, metal, gpu_includes)
     tasks_source, tasks = device / 'package/Tasks.c', out / 'Tasks.o'
     compile_source(build, target, c_record, tasks_source, tasks, [])
@@ -1003,7 +1012,7 @@ def main():
     run(['xcrun', 'ar', 'rcs', archive, *objects])
     sources = ([driver / name for name in DRIVER] + [aes_driver / name for name in AES_SOURCES] +
                [source, aes_source, net_source, pointer_source, package / 'Input.h', package / 'Touch.cpp', hid_fixture, device / 'package/CpuSpeed.h',
-                package / 'TouchChip.h', package / 'SmmuBypass.h', touch_image, *touch_sources, *kit_sources, pm4 / 'AdrenoPM4.c', *adreno_sources, *views,
+                package / 'TouchChip.h', package / 'SmmuBypass.h', *([] if local_addon else [touch_image]), *touch_sources, *kit_sources, pm4 / 'AdrenoPM4.c', *adreno_sources, *views,
                 adreno / 'NativeAdrenoAccelerator.cpp', accelerator_recipe, plan_path, gpu_source,
                 gpu_source.with_name('Gpu.h'), metal_source, tasks_source, fixture, aes_fixture, net_fixture,
                 *sorted(headers.glob('*.h')), Path(__file__).resolve()])

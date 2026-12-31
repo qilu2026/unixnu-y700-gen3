@@ -133,6 +133,7 @@ def main():
         if lzma['expanded_sha256'] != seal['kernel_sha256'] or lzma['lzma_sha256'] != sha256(packed_path):
             raise SystemExit('the LZMA kernel does not expand to the sealed kernel')
         report = {'input': str(args.kernel), 'input_sha256': input_sha256, 'kernel_args': line,
+                  'touch_addon': b'firmware/novatek_ts_csot_fw.bin\0' in original,
                   'probe': options, 'probe_result': patched, 'probe_bytes_changed': changed,
                   'sealed_sha256': seal['kernel_sha256'], 'seal_hmac_sha256': seal['hmac_sha256'],
                   'seal_static_if_sites': seal['static_if_sites_prepatched'], 'lzma': str(args.out),

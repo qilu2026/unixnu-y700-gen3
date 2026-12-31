@@ -22,8 +22,12 @@ extern "C" {
 #include "TouchChip.h"
 bool tb321fu_bl_screen_off(void);      // Tb321fuBacklight.cpp
 bool tb321fu_buttons_proven(void);     // Tb321fuButtons.cpp
+#if defined(TB321FU_TOUCH_ADDON)
+uint8_t *tb321fu_read_touch_image(void);
+#else
 extern const uint8_t native_touch_firmware[];
 extern const uint32_t native_touch_firmware_size;
+#endif
 extern volatile uint32_t tb321fu_tune[8];   // Display.cpp
 IOLock *tb710fu_apps_smmu_lock(void);
 }
@@ -549,6 +553,15 @@ void run(void *, wait_result_t)
     thread_set_thread_name(current_thread(), "tb321fu-touch");
     // After storage and USB have their routes and the log is up.
     IOSleep(20000);
+#if defined(TB321FU_TOUCH_ADDON)
+    constexpr uint32_t native_touch_firmware_size = 196608;
+    uint8_t *native_touch_firmware = stage >= 4 ? tb321fu_read_touch_image() : nullptr;
+    if (stage >= 4 && !native_touch_firmware) {
+        printf("tb321fu touch: missing or invalid local firmware, leaving touch off\n");
+        thread_terminate(current_thread());
+        __builtin_unreachable();
+    }
+#endif
     Touch *t = IOMallocType(Touch);
     bool ok = observe(*t);
     if (ok && stage >= 2) {
@@ -567,6 +580,11 @@ void run(void *, wait_result_t)
     if (ok && stage >= 4) {
         follow(*t);
     }
+#if defined(TB321FU_TOUCH_ADDON)
+    if (native_touch_firmware) {
+        IOFreeData(native_touch_firmware, native_touch_firmware_size);
+    }
+#endif
     thread_terminate(current_thread());
     __builtin_unreachable();
 }

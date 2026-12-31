@@ -555,8 +555,10 @@ jobs:
         working-directory: UniXNU
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          TB321FU_TOUCH_ADDON: '1'
         run: |
           set -euo pipefail
+          python3 ../device/scripts/stage-tb321fu-sensor-reg.py
           ./unixnu build kernel -D ../device --os "$OS_PROFILE"
           work=$(./unixnu status --json -D ../device --os "$OS_PROFILE" | python3 -c 'import json, sys; print(json.load(sys.stdin)["output"])')
           mkdir -p ../out/kernel
