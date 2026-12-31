@@ -146,14 +146,15 @@ static const uint64_t kScmGpuInitRegs = 0x42002801, kScmIsAvailable = 0x42000601
 static const uint64_t kScmSmc64 = 0x40000000, kScmInterrupted = 1, kGpuInitRegs = 0x9;
 static const int64_t kScmBusy = -12;
 static const uint64_t kScmInterruptedWaitNs = 30ull * 1000 * 1000 * 1000;
-static const uint32_t kSqeMode = 0644, kSqeBytes = 85044;
+static const uint32_t kSqeMode = 0644, kSqeBytes = 85364;
+static_assert(kSqeBytes > 4 && kSqeBytes - 4 <= 0x15000, "SQE program must fit its reserved buffer");
 __attribute__((used)) static const char kSqeName[] = "firmware/gen70900_sqe.fw";
 __attribute__((used)) static const char kSqeSha256[] =
-    "a739a1ef14e4418c5a1f1e1da444deb71aeeb4a31370ab41a4dddf378ab5683d";
+    "f756bafe5f69a87161c7c53385386374a791861a574c244e845baba677993842";
 static const uint32_t kZapMode = 0644, kZapBytes = 12088;
 __attribute__((used)) static const char kZapName[] = "firmware/gen70900_zap.mbn";
 __attribute__((used)) static const char kZapSha256[] =
-    "8d0a7668fc4c432d73d2b64782d0e6a6c5c0aa211219461d454e4ecf3322c1f8";
+    "1e1323537a3032be8f30129e67e1e862275395ac57df632a03559537f7de851f";
 static const uint64_t kZapBase = 0x9b09a000, kScmPasInit = 0x42000201;
 static const uint64_t kScmPasMem = 0x42000202, kScmPasAuth = 0x42000205, kScmPasAuthId = 0x02000205;
 static const uint32_t kZapRegion = 0x2000, kZapPas = 13, kPtLoad = 1, kMdtType = 0x07000000, kMdtHash = 0x02000000;
@@ -1298,7 +1299,7 @@ extern "C" uint8_t *tb321fu_read_touch_image(void)
 {
     static constexpr char name[] __attribute__((used)) = "firmware/novatek_ts_csot_fw.bin";
     const Pin pin = {name, sizeof(name), 0644, 196608,
-                     "d668c0cdc69dccb007db8eab4a70ff003fb0e400284760731edd5b737203f5d5",
+                     "25618d5c50935b0b76bb13337628511cee795a8ca24c3c836684975f29fb7ae7",
                      "touch firmware absent", "touch firmware mismatch"};
     const uint8_t *addon = nullptr;
     uint8_t *image = nullptr;
@@ -2189,6 +2190,9 @@ static const char *sqeLoad()
     uint8_t *sqe = nullptr;
     const char *verdict = addonFind(addon, addonBytes, entries) ? firmwareRead(addon, addonBytes, entries, kSqePin, sqe)
                                                                 : kSqePin.absent;
+    if (!verdict && kSqeBytes - 4 > kCpBytes[kSqe]) {
+        verdict = "refused (SQE larger than reserved buffer)";
+    }
     if (!verdict) {
         memcpy(gmu.cp[kSqe], sqe + 4, kSqeBytes - 4);
         flush_dcache64(reinterpret_cast<addr64_t>(gmu.cp[kSqe]), kSqeBytes - 4, false);

@@ -33,7 +33,7 @@ HID_FIXTURE = f'hid-device-{BUILD}.json'
 HID_INIT = '__GLOBAL__sub_I_Pointer.cpp'
 HID_FAMILY = ('IOHIDDevice',)
 TOUCH_FIRMWARE = ('.cache/firmware/novatek/novatek_ts_csot_fw.bin', 196608,
-                  'd668c0cdc69dccb007db8eab4a70ff003fb0e400284760731edd5b737203f5d5')
+                  '25618d5c50935b0b76bb13337628511cee795a8ca24c3c836684975f29fb7ae7')
 KERNEL_TEXT = ('d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9',
                0xfffffe000ba90000, 0xfffffe000c4a0000)
 DRIVER = ('NativeLegacyDisplay.cpp', 'NativeLegacyRequest.h', 'NativeGpuTrace.h', 'NativeGOPWire.h',

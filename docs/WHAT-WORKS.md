@@ -1,5 +1,9 @@
 # What works on this tablet, and how
 
+**Experimental ZUXOS 1.5.10.184 branch.** GPU and CSOT touch pins come from the
+[TB321FU manifest](https://github.com/Nothing1024/y700-gen3-macos/blob/fbec736cc1cf4aa4bb7653f711f50c5c05c9d869/proprietary-files.txt).
+The actual panel, firmware and boot device tree still require local verification. The BOE panel is not covered.
+
 **Fork note, 2027-01-01.** All hardware observations below refer to the upstream author's tablet.
 Cloud builds with TB321FU_TOUCH_ADDON=1 read the pinned Novatek firmware from the local add-on.
 No device test has been performed for this variant. The empty sensor registry used for CI cannot establish sensor functionality.

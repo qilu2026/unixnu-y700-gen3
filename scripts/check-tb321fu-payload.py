@@ -91,10 +91,10 @@ DISPLAY_AUTORESET, ROW_AUTORESET = '480', '900'
 LOG_STAGES = ('7g-first', '7g', *ROW_STAGES)
 GMU_FIRMWARE = ('firmware/gmu_gen70900.bin', 0o644, 78588,
                 '9685f62c42543befcaee68d25355e16bf55cdb0d573bddcc9f6633f59eec3f72')
-SQE_FIRMWARE = ('firmware/gen70900_sqe.fw', 0o644, 85044,
-                'a739a1ef14e4418c5a1f1e1da444deb71aeeb4a31370ab41a4dddf378ab5683d')
+SQE_FIRMWARE = ('firmware/gen70900_sqe.fw', 0o644, 85364,
+                'f756bafe5f69a87161c7c53385386374a791861a574c244e845baba677993842')
 ZAP_FIRMWARE = ('firmware/gen70900_zap.mbn', 0o644, 12088,
-                '8d0a7668fc4c432d73d2b64782d0e6a6c5c0aa211219461d454e4ecf3322c1f8')
+                '1e1323537a3032be8f30129e67e1e862275395ac57df632a03559537f7de851f')
 FIRMWARE_STAGES = {'7i-first': (GMU_FIRMWARE,), '7i': (GMU_FIRMWARE,), '7j-first': (GMU_FIRMWARE, SQE_FIRMWARE),
                    '7j': (GMU_FIRMWARE, SQE_FIRMWARE), '7k-first': (GMU_FIRMWARE, SQE_FIRMWARE, ZAP_FIRMWARE),
                    '7k': (GMU_FIRMWARE, SQE_FIRMWARE, ZAP_FIRMWARE),
@@ -484,7 +484,7 @@ def video_failures(files, entries):
 
 
 TOUCH_FILE = 'firmware/novatek_ts_csot_fw.bin'
-TOUCH_SHA256 = 'd668c0cdc69dccb007db8eab4a70ff003fb0e400284760731edd5b737203f5d5'
+TOUCH_SHA256 = '25618d5c50935b0b76bb13337628511cee795a8ca24c3c836684975f29fb7ae7'
 
 
 def touch_failures(files, required):
