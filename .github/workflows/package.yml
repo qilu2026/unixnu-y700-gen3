@@ -94,6 +94,18 @@ jobs:
             test -x "$RUNNER_TEMP/host/bin/$t" || { echo "missing $t"; exit 1; }
           done
           "$RUNNER_TEMP/host/bin/llvm-nm" --version
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          recipe = Path(os.environ["GITHUB_WORKSPACE"]) / "UniXNU/scripts/build-adreno740-accelerator.py"
+          before = "llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'"
+          after = "llvm = Path(os.environ['RUNNER_TEMP']) / 'host/bin'"
+          src = recipe.read_text()
+          if src.count(before) != 1:
+              raise SystemExit("Review Adreno tool location on this revision")
+          recipe.write_text(src.replace(before, after))
+          PY
+          "$RUNNER_TEMP/host/bin/llvm-objcopy" --version
           df -h .
       - name: age
         env:
