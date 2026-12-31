@@ -2,7 +2,7 @@
 # build.sh - out/tb321fu-loginturn for the tablet: arm64e with 4 KiB pages, signed ad hoc; its code hash (printed) must be in the tablet's trust cache.
 set -e; cd ${0:A:h}; mkdir -p out/test
 F=(-Wall -Wextra -Werror -framework CoreGraphics -framework CoreFoundation -framework SystemConfiguration)
-xcrun clang -arch arm64 -mmacosx-version-min=26.0 -g -O1 -fsanitize=address,undefined $F test.c -o out/test/login-turn
+xcrun clang -arch "$(uname -m)" -mmacosx-version-min=26.0 -g -O1 -fsanitize=address,undefined $F test.c -o out/test/login-turn
 S='{"DisplaySets":{"Configs":[{"DisplayConfig":[{"UUID":"x","Rotation":W}],"ConfigVersion":1}]},"Version":1}'
 print -r -- ${S/W/270} | plutil -convert binary1 -o out/test/turned.plist -; print -r -- ${S/W/45} | plutil -convert xml1 -o out/test/odd.plist -; print nothing > out/test/broken.plist
 out/test/login-turn out/test

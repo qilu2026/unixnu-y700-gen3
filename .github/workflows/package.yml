@@ -116,6 +116,9 @@ jobs:
           test "$(git -C deps/linux rev-parse HEAD)" = 458c6079fc1d41d564c37679c8ace02cd83ee817
           bash tools/fetch-sources.sh
           bash tools/fetch-sources.sh --check
+      - name: Build and test login rotation
+        if: inputs.part != 'kernel'
+        run: zsh device/apps/login-turn/build.sh
       - name: NativeMetal
         if: inputs.part != 'kernel'
         run: |
@@ -430,8 +433,32 @@ jobs:
           stand_in = json.loads((work / 'absent/report.json').read_text())['cdhash']
           runtime.script('addon-add-dir.py', shims, work / 'stand-in.bin', 'bin', work / 'absent/bin')
           shims = work / 'stand-in.bin'
-          runtime.script('addon-add-dir.py', shims, addon, 'Library/LaunchDaemons', device / 'package/LaunchDaemons',
-                         *logs)
+          # Only carry complete, non-device-specific groups. Account and Wi-Fi are staged locally.
+          login = device / 'apps/login-turn/out/tb321fu-loginturn'
+          login_hash = runtime.verified_cdhash(login)
+          common = work / 'common'
+          common.mkdir()
+          for name, source in [(check.LOGINTURN_JOB, check.AWAKE[check.LOGINTURN_JOB])]:
+              path = common / name
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_bytes((device / source).read_bytes())
+              path.chmod(0o644)
+          (common / 'bin').mkdir()
+          (common / check.LOGINTURN).write_bytes(login.read_bytes())
+          (common / check.LOGINTURN).chmod(0o755)
+          runtime.script('addon-add-dir.py', shims, work / 'base.bin', 'bin', common / 'bin',
+                         'Library/LaunchAgents', common / 'Library/LaunchAgents')
+          shims = work / 'base.bin'
+          stream, awake = 'org.unixnu.tb321fu.logstream.plist', 'org.unixnu.tb321fu.awake.plist'
+          def daemons(name, modes):
+              folder = work / name
+              folder.mkdir()
+              for plist, mode in {'org.unixnu.tb321fu.growdata.plist': 0o644,
+                                  'org.unixnu.tb321fu.webcam.plist': 0o644, **modes}.items():
+                  (folder / plist).write_bytes((device / 'package/LaunchDaemons' / plist).read_bytes())
+                  (folder / plist).chmod(mode)
+              return ('Library/LaunchDaemons', folder, *logs)
+          runtime.script('addon-add-dir.py', shims, addon, *daemons('jobs', {stream: 0o644, awake: 0o644}))
           shim = work / 'boot-shims/bootshim/apfs_boot_util'
           cdhash = runtime.verified_cdhash(shim)
           computed = check.cdhash(shim.read_bytes())
@@ -439,7 +466,7 @@ jobs:
               raise SystemExit(f'codesign gives CDHash {cdhash}, the payload check {computed and computed.hex()}')
           metal = json.loads((out.parent / 'metal/metal-bundle.json').read_text())
           runtime.script('trust-append-module.py', out / 'ipsw-trustcache.bin', out / 'trustcache.bin', cdhash,
-                         metal['cdhash'], stand_in)
+                         metal['cdhash'], stand_in, login_hash)
           trust = (out / 'trustcache.bin').read_bytes()
           failures, found = check.shim_failures(addon.read_bytes(), trust, True, awake=True)
           if failures or found != cdhash:
@@ -448,14 +475,6 @@ jobs:
               raise SystemExit(f'the GPU addon lacks {check.STAND_IN}')
           if check.trust_entries(trust).get(bytes.fromhex(metal['cdhash'])) != check.SHA256:
               raise SystemExit(f'the trust cache holds no SHA-256 entry for the Metal bundle CDHash {metal["cdhash"]}')
-          stream, awake = 'org.unixnu.tb321fu.logstream.plist', 'org.unixnu.tb321fu.awake.plist'
-          def daemons(name, modes):
-              folder = work / name
-              folder.mkdir()
-              for plist, mode in modes.items():
-                  (folder / plist).write_bytes((device / 'package/LaunchDaemons' / plist).read_bytes())
-                  (folder / plist).chmod(mode)
-              return ('Library/LaunchDaemons', folder, *logs)
           for why, text, pairs in (('without the plist', 'with the log stream job', logs),
                                    ('with the plist at mode 755', f'{stream} has mode 755',
                                     daemons('daemons-755', {stream: 0o755, awake: 0o644})),
