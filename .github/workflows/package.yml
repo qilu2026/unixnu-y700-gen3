@@ -24,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: package-${{ inputs.part }}-${{ github.ref }}
+  group: package-${{ inputs.part }}-${{ github.sha }}
   cancel-in-progress: false
 
 env:
@@ -46,11 +46,22 @@ jobs:
           set -euo pipefail
           [[ "$RECIPIENT" =~ ^age1pq1[0-9a-z]+$ ]] || exit 1
           printf '%s\n' "$RECIPIENT" > "$RUNNER_TEMP/y700.pub"
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          path: device
-          persist-credentials: false
+      - name: Fetch the exact public board commit
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          git init -q device
+          git -C device remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          for attempt in 1 2 3; do
+            if git -C device -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=40 fetch --no-tags --depth=1 origin "$GITHUB_SHA"; then
+              break
+            fi
+            sleep 3
+          done
+          git -C device checkout --detach "$GITHUB_SHA"
+          test "$(git -C device rev-parse HEAD)" = "$GITHUB_SHA"
       - name: UniXNU
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           commit=$(python3 -c 'import tomllib; print(tomllib.load(open("device/upstream.toml", "rb"))["unixnu"]["commit"])')
@@ -363,6 +374,25 @@ jobs:
           (out / 'metal-bundle.json').write_text(json.dumps(report, indent=2) + '\n')
           print(json.dumps(report, indent=2))
           PY
+      - name: Keep the signed Metal bundle independently of the boot components
+        if: inputs.part != 'kernel'
+        working-directory: out/metal
+        run: |
+          set -euo pipefail
+          for f in metal-bundle.tar metal-bundle.json; do
+            age -R "$RUNNER_TEMP/y700.pub" -o "$f.age" "$f"
+          done
+          shasum -a 256 metal-bundle.tar.age metal-bundle.json.age > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: inputs.part != 'kernel'
+        with:
+          name: metal
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            out/metal/metal-bundle.tar.age
+            out/metal/metal-bundle.json.age
+            out/metal/SHA256SUMS
       - name: trust cache
         if: inputs.part != 'kernel'
         working-directory: UniXNU
