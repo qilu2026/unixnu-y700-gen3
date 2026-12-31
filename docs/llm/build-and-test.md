@@ -85,7 +85,8 @@ Traps:
 - `lab/pack-metal.sh` needs the built webcam program, the login screen's program, `private-camera/sensors.txt` and the video test program. Without them, take those entries out of your copy.
 - `lab/pack-metal.sh` also builds UniXNU's stand-in for the services the kernel refuses (`scripts/absent-service`) and puts it into the add-on. **Leave it in:** without it macOS's power service hangs within the first hours.
 - `lab/wifi-build.sh` and `lab/audio-build.sh` compile only that part, to find compiler errors early.
-- The package workflow applies `patches/gopframebuffer` and `patches/armcpu`, but not `patches/submodules`, `patches/adreno740` or most of `patches/unixnu`. **The kernel it builds is therefore not the one described in WHAT-WORKS.md**: sleep, for one, is missing.
+- In this fork, `package` uses `scripts/cloud-patches.py` for the full driver patches and the UniXNU changes listed in `patches.md`. Applying them does not establish feature parity with the maintainer's tablet. For a local check of pinned source trees run `python3 scripts/cloud-patches.py WORKSPACE --check` with Python 3.11 or later. Use `--flat` for sibling driver checkouts.
+- Only `windows-check.yml` is a short host test. All workflows in this fork are manual. The larger package and userdata jobs require an age 1.4 public recipient at dispatch. Never enter an identity, device file, or serial. A blank Data size skips the seed job. A logical volume size must be determined from the actual storage layout. These jobs do not create a ready-to-boot tablet image.
 
 ## Start
 

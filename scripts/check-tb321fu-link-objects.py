@@ -72,7 +72,7 @@ def main():
         print("FAIL: object directory or filelist outside tree")
         return 1
     try:
-        entries = [line.strip() for line in filelist.read_text().splitlines() if line.strip()]
+        entries = [line.strip() for line in filelist.read_text(encoding="utf-8").splitlines() if line.strip()]
     except (OSError, UnicodeError):
         print("FAIL: unreadable link.filelist")
         return 1

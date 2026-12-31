@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Host-only checks based on docs/llm/build-and-test.md. No tablet data or image builds.
+name: Y700 macOS environment check
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  host:
+    if: github.event.repository.visibility == 'public'
+    runs-on: macos-26
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Inspect standard runner
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          test "$(uname -m)" = arm64
+          df -h .
+          ls -d /Applications/Xcode*.app
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          python3 --version
+          python3 -c 'import tomllib'
+      - name: Test the host tools and hardware-independent policies
+        run: |
+          set -euo pipefail
+          python3 tests/extras/link-objects-test.py
+          python3 scripts/check-tb321fu-asm.py package
+          for name in gpurest screenrest ufspark; do
+            xcrun clang++ -std=c++17 -o "$RUNNER_TEMP/$name" "tests/sleep/$name.cpp"
+            "$RUNNER_TEMP/$name" | tail -1
+          done
+      - name: Check exact Xcode required by the package workflow
+        run: |
+          set -euo pipefail
+          export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          test -d "$DEVELOPER_DIR" || { echo "::error::Xcode 26.6 is missing on this runner"; exit 1; }
+          xcodebuild -version

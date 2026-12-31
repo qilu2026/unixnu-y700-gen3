@@ -5,6 +5,10 @@ name: userdata
 on:
   workflow_dispatch:
     inputs:
+      recipient:
+        description: One age 1.4 public recipient (age1pq1...). Never supply a private key.
+        type: string
+        required: true
       upload:
         description: Upload userdata-root.img with its report for the writer on the tablet
         type: boolean
@@ -30,6 +34,13 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 240
     steps:
+      - name: Validate the public artifact recipient
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          set -euo pipefail
+          [[ "$RECIPIENT" =~ ^age1pq1[0-9a-z]+$ ]] || exit 1
+          printf '%s\n' "$RECIPIENT" > "$RUNNER_TEMP/y700.pub"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           path: device
@@ -144,7 +155,7 @@ jobs:
           rm -rf "${GITHUB_WORKSPACE:?}/UniXNU/out/ipsw"
           df -h "$GITHUB_WORKSPACE"
           cd out/userdata
-          age -R "$GITHUB_WORKSPACE/device/.github/age-recipients" -o userdata-root.img.age userdata-root.img
+          age -R "$RUNNER_TEMP/y700.pub" -o userdata-root.img.age userdata-root.img
           ls -l userdata-root.img userdata-root.img.age
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: inputs.upload

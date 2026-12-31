@@ -17,7 +17,7 @@ class LinkObjectTests(unittest.TestCase):
         self.filelist = self.root / "link.filelist"
 
     def run_check(self, entries, extra=()):
-        self.filelist.write_text("\n".join(map(str, entries))+"\n")
+        self.filelist.write_text("\n".join(map(str, entries))+"\n", encoding="utf-8")
         return subprocess.run([sys.executable, str(CHECK), "--tree", str(self.tree),
                                "--object-dir", str(self.root), "--platform", "2",
                                "--version", "27.0", *extra], capture_output=True, text=True)
@@ -44,8 +44,17 @@ class LinkObjectTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             outside = pathlib.Path(td)/"unrelated.o"
             outside.write_bytes(obj())
-            (self.root/"alias.o").symlink_to(outside)
-            for entry in (outside, "alias.o"):
+            alias = self.root/"alias.o"
+            try:
+                alias.symlink_to(outside)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 1314:
+                    raise
+                # Windows without developer mode: still test a real redirect outside the tree.
+                import _winapi
+                _winapi.CreateJunction(td, str(self.root/"redirect"))
+                alias = self.root/"redirect"/outside.name
+            for entry in (outside, alias.relative_to(self.root)):
                 run = self.run_check([entry])
                 self.assertEqual(run.returncode, 1, run.stderr)
                 self.assertIn("outside tree", run.stdout)
