@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Based on docs/PORT-REFERENCE.md and the pinned Mu-Silicium build.
+name: Build and check TB321FU UEFI
+on:
+  workflow_call:
+    inputs:
+      recipient:
+        description: Public age recipient only
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: uefi-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  firmware:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Prepare isolated source trees
+        timeout-minutes: 8
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          set -euo pipefail
+          [[ "$RECIPIENT" =~ ^age1pq1[0-9a-z]+$ ]] || exit 1
+          printf '%s\n' "$RECIPIENT" > "$RUNNER_TEMP/public.age"
+          mkdir -p "$RUNNER_TEMP/y7"
+          cd "$RUNNER_TEMP/y7"
+          pinned() {
+            git init -q "$1"
+            git -C "$1" remote add origin "$2"
+            git -C "$1" fetch --no-tags --depth 1 origin "$3"
+            git -C "$1" checkout --detach FETCH_HEAD
+            test "$(git -C "$1" rev-parse HEAD)" = "$3"
+          }
+          pinned device "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          pin() { python3 -c 'import sys,tomllib; print(tomllib.load(open("device/upstream.toml","rb"))[sys.argv[1]][sys.argv[2]])' "$@"; }
+          pinned UniXNU "$(pin unixnu git)" "$(pin unixnu commit)"
+          pinned uefi-sheng "$(pin uefi git)" "$(pin uefi commit)"
+          git -C uefi-sheng submodule update --init --depth 1 -- Mu_Basecore
+          git -C uefi-sheng/Mu_Basecore submodule update --init --depth 1 --jobs 4 -- \
+            MdePkg/Library/BaseFdtLib/libfdt MdePkg/Library/MipiSysTLib/mipisyst \
+            BaseTools/Source/C/BrotliCompress/brotli MdeModulePkg/Library/BrotliCustomDecompressLib/brotli \
+            SecurityPkg/DeviceSecurity/SpdmLib/libspdm
+          cp device/local.toml.example device/local.toml
+      - name: Prepare compiler and packaging tools
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/y7"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 llvm-22 lld-22 nasm acpica-tools \
+            gcc-aarch64-linux-gnu device-tree-compiler uuid-dev python3-venv
+          python3 -m venv venv
+          venv/bin/python -m pip install -r uefi-sheng/pip-requirements.txt edk2-pytool-extensions==0.31.7 edk2-pytool-library==0.23.18
+          for tool in clang lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            test -x "/usr/lib/llvm-22/bin/$tool" || { echo "missing $tool"; exit 1; }
+          done
+          curl -fsSL --retry 3 https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz -o age.tar.gz
+          echo '63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd  age.tar.gz' | sha256sum -c
+          tar -xzf age.tar.gz
+          printf 'probe' | ./age/age -R "$RUNNER_TEMP/public.age" -o probe.age
+      - name: Check the public CN 1.5.10.184 memory map
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/y7"
+          # Only the single XZ-compressed xbl_config record. Never upload it.
+          curl -fsSL --retry 3 --max-time 90 --range 6730792970-6730816761 --max-filesize 23792 \
+            https://ota-cdn.lenovo.com/firmware/202629135222236-2821.zip -o memory.xz
+          echo '6006862ae6c89f7ce1cbb9c1309754be2835eb4537f7c943676337b328c76318  memory.xz' | sha256sum -c
+          mkdir -p device/.cache/firmware
+          xz -dc memory.xz > device/.cache/firmware/xbl_config_a
+          echo '4ce7e3c606f86544f897502dc970fc0bf02e9dba536b6636e267f30834f505cc  device/.cache/firmware/xbl_config_a' | sha256sum -c
+      - name: Build DEBUG and run all firmware checks
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/y7"
+          export PATH="$PWD/venv/bin:/usr/lib/llvm-22/bin:$PATH"
+          export CLANG_BIN=/usr/lib/llvm-22/bin/ CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
+          python3 device/scripts/build-tb321fu-firmware.py --unixnu "$PWD/UniXNU" --uefi "$PWD/uefi-sheng" \
+            --record "$PWD/record" --revision "$GITHUB_SHA" --target DEBUG -j 4
+          python3 - <<'PY'
+          import json, pathlib, runpy
+          root = pathlib.Path('record')
+          fd = runpy.run_path('device/scripts/build-tb321fu-bootimg.py')['checked_firmware'](root)
+          if len(fd) != 3145728 or json.loads((root / 'firmware.json').read_text())['target'] != 'DEBUG':
+              raise SystemExit("Unexpected firmware output")
+          PY
+      - name: Encrypt verified source build and reports only
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/y7/record"
+          mkdir "$GITHUB_WORKSPACE/verified"
+          for file in SILICIUM_UEFI.fd firmware.json build-guard.json memory-map.json fv-modules.json; do
+            ../age/age -R "$RUNNER_TEMP/public.age" -o "$GITHUB_WORKSPACE/verified/$file.age" "$file"
+          done
+          cd "$GITHUB_WORKSPACE/verified"
+          sha256sum *.age > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: checked-uefi
+          retention-days: 3
+          if-no-files-found: error
+          path: verified/

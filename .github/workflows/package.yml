@@ -8,7 +8,7 @@ on:
       part:
         description: Select an independent build. Graphics includes the trust cache.
         type: choice
-        options: [kernel, graphics, both]
+        options: [kernel, graphics, both, uefi]
         default: kernel
       recipient:
         description: One age 1.4 public recipient (age1pq1...). Never supply a private key.
@@ -34,7 +34,13 @@ env:
   RAM_DATA_GIB: 1
 
 jobs:
+  uefi:
+    if: inputs.part == 'uefi' && github.event.repository.visibility == 'public'
+    uses: ./.github/workflows/uefi-check.yml
+    with:
+      recipient: ${{ inputs.recipient }}
   kernel:
+    if: inputs.part != 'uefi'
     name: ${{ inputs.part }}
     runs-on: macos-26-intel
     timeout-minutes: 180
@@ -610,7 +616,7 @@ jobs:
           path: UniXNU/out/tb321fu/*/*/logs/
 
   seed:
-    if: inputs.data_gib != ''
+    if: inputs.data_gib != '' && inputs.part != 'uefi'
     runs-on: macos-26
     timeout-minutes: 120
     steps:
