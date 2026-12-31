@@ -237,8 +237,11 @@ def init_failures(nm, objdump, obj):
 
 
 def host(command, log, env):
+    # DataExtension copies two model disks for each simulated power cut.
+    # Allow for variable memory bandwidth on shared Intel builders.
+    limit = 600 if Path(command[0]).name == 'DataExtension' else 120
     result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            timeout=120)
+                            timeout=limit)
     log.write_text(result.stdout)
     if result.returncode:
         raise SystemExit(f'{command[0]} {Path(command[-1]).name}: rc {result.returncode}\n{result.stdout[-4000:]}')
