@@ -105,6 +105,17 @@ jobs:
           ./unixnu defconfig tb321fu_macos_defconfig -D ../device --os "$OS_PROFILE"
           ./unixnu fetch -D ../device --os "$OS_PROFILE"
           ./unixnu fetch ShengUfsPort -D ../device --os "$OS_PROFILE"
+      - name: Verify locked Wi-Fi sources before building XNU
+        if: inputs.part != 'graphics'
+        run: |
+          set -euo pipefail
+          cd device/drivers/Ath12kWifi
+          # The stable maintainer's GitHub mirror supports sparse fetches.
+          # The upstream verifier still checks the full locked commit and imported files.
+          git clone --depth 1 --branch v7.0.14 --filter=blob:none --sparse https://github.com/gregkh/linux.git deps/linux
+          test "$(git -C deps/linux rev-parse HEAD)" = 458c6079fc1d41d564c37679c8ace02cd83ee817
+          bash tools/fetch-sources.sh
+          bash tools/fetch-sources.sh --check
       - name: NativeMetal
         if: inputs.part != 'kernel'
         run: |
