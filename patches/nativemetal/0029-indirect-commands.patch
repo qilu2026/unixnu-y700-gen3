@@ -1,0 +1,692 @@
+SPDX-License-Identifier: MIT
+Written for this driver after Apple's documentation of MTLIndirectCommandBuffer.
+
+Indirect command buffers that the CPU encodes, for draws and dispatches: with pipeline, buffers and states of their own or inherited, reset,
+copy, optimize, ranges, barriers. Executing a range replays its commands through the encoder's own methods.
+Only with NATIVE_METAL_INDIRECT_COMMANDS=1; without it nothing is created and the answers stay NO, as before.
+
+diff --git a/objc/NativeAdrenoMetalV2/IndirectCommands.inc b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+new file mode 100644
+index 0000000..06a0996
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+@@ -0,0 +1,551 @@
++// SPDX-License-Identifier: MIT
++// IndirectCommands.inc - part of NativeAdrenoMetalV2.mm: indirect command buffers whose commands the program encodes on the CPU.
++// Only with NATIVE_METAL_INDIRECT_COMMANDS=1. A command is kept as what the program asked for. Executing a range replays it through the
++// encoder's own methods, so a command draws exactly as the same call would, and encoders that execute none do nothing else than before.
++// The program may not change a command between executing it and committing: the GPU would see the change, the replay has not. That gives an
++// error at commit, never the old picture. Not here: commands encoded by shaders, ranges read from a buffer, patches, mesh functions.
++
++enum : uint8_t { kNMV2IndirectNothing, kNMV2IndirectDraw, kNMV2IndirectDrawIndexed, kNMV2IndirectGroups, kNMV2IndirectThreads };
++static const NSUInteger kNMV2IndirectMaxCommands = 1u << 20;
++
++struct NMV2IndirectBinding {
++    NMV2Buffer *buffer;
++    uint64_t offset;
++    NSUInteger stride; // kNMV2BufferLayoutStrideDynamic: not given
++    uint8_t index;
++    BOOL fragment;
++};
++
++struct NMV2IndirectCommand {
++    // What it does
++    uint8_t kind = kNMV2IndirectNothing;
++    BOOL barrier = NO;
++    id pipeline = nil;
++    std::vector<NMV2IndirectBinding> bindings;
++    std::vector<std::pair<uint8_t, NSUInteger>> groupMemory;
++    NSString *problem = nil; // the first thing asked of it that cannot be done: an error when it is executed
++    MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
++    NSUInteger start = 0, count = 0, instances = 0, baseInstance = 0;
++    NSInteger baseVertex = 0;
++    MTLIndexType indexType = MTLIndexTypeUInt16;
++    NMV2Buffer *indexBuffer = nil;
++    NSUInteger indexOffset = 0;
++    MTLSize grid = {0, 0, 0}, group = {0, 0, 0};
++    id<MTLDepthStencilState> depthStencil = nil; // these six count only where the descriptor does not say "inherit"
++    float depthBias = 0, slopeScale = 0, biasClamp = 0;
++    MTLDepthClipMode clipMode = MTLDepthClipModeClip;
++    MTLCullMode cull = MTLCullModeNone;
++    MTLWinding winding = MTLWindingClockwise;
++    MTLTriangleFillMode fill = MTLTriangleFillModeFill;
++};
++
++struct NMV2IndirectSlot {
++    NMV2IndirectCommand command;
++    uint64_t changed = 0;    // when the program last changed it
++    uint64_t changedGpu = 0; // when a blit command last did, encoded in the command buffer changedBy
++    uint64_t changedBy = 0;
++};
++
++@interface NMV2IndirectContents : NSObject {
++@public
++    NMV2Lock _lock;
++    MTLIndirectCommandBufferDescriptor *_descriptor;
++    std::vector<std::unique_ptr<NMV2IndirectSlot>> _slots; // empty until first used
++    uint64_t _now;
++}
++@end
++@implementation NMV2IndirectContents
++@end
++
++static const char kNMV2IndirectContentsKey = 0;
++
++static NMV2IndirectContents *nm_v2_indirect_contents(id buffer) {
++    return [buffer isKindOfClass:[NMV2IndirectCommandBuffer class]] ? objc_getAssociatedObject(buffer, &kNMV2IndirectContentsKey) : nil;
++}
++static BOOL nm_v2_indirect_holds(NMV2IndirectContents *c, NSRange r) {
++    return r.location <= c->_slots.size() && r.length <= c->_slots.size() - r.location;
++}
++// `by`: the command buffer that a blit command is encoded in, nil: the program itself. The lock is held.
++static void nm_v2_indirect_touch(NMV2IndirectContents *c, NMV2IndirectSlot &slot, NMV2CommandBuffer *by) {
++    ++c->_now;
++    if (by) {
++        slot.changedGpu = c->_now;
++        slot.changedBy = by->_globalTraceObjectID;
++    } else {
++        slot.changed = c->_now;
++    }
++}
++template <typename Change> static void nm_v2_indirect_change(NMV2IndirectContents *c, NSUInteger index, Change change) {
++    NMV2_LOCK_RAW(c->_lock) {
++        std::unique_ptr<NMV2IndirectSlot> &slot = c->_slots[index];
++        if (!slot) slot.reset(new NMV2IndirectSlot());
++        nm_v2_indirect_touch(c, *slot, nil);
++        change(slot->command);
++    }
++}
++static void nm_v2_indirect_reset(NMV2IndirectContents *c, NSRange range, NMV2CommandBuffer *by) {
++    std::vector<NMV2IndirectCommand> old; // released after the lock
++    NMV2_LOCK_RAW(c->_lock) {
++        for (NSUInteger i = range.location; i < NSMaxRange(range); ++i) {
++            if (!c->_slots[i]) continue;
++            old.push_back(std::move(c->_slots[i]->command));
++            c->_slots[i]->command = NMV2IndirectCommand();
++            nm_v2_indirect_touch(c, *c->_slots[i], by);
++        }
++    }
++}
++static void nm_v2_indirect_problem(NMV2IndirectCommand &command, NSString *problem) {
++    if (!command.problem) command.problem = problem;
++}
++static void nm_v2_indirect_bind(NMV2IndirectContents *c, NSUInteger at, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger stride, NSUInteger index, BOOL fragment, NSUInteger limit) {
++    __unsafe_unretained NMV2Buffer *b = nm_v2_as_buffer(buffer);
++    nm_v2_indirect_change(c, at, [&](NMV2IndirectCommand &command) {
++        if (c->_descriptor.inheritBuffers) return nm_v2_indirect_problem(command, @"sets a buffer, but its command buffer inherits buffers");
++        if (index >= limit || index >= kNMV2MaxComputeBufferSlots) return nm_v2_indirect_problem(command, @"sets a buffer at an index beyond the largest of its descriptor");
++        if (buffer && (!b || offset > b->_length)) return nm_v2_indirect_problem(command, @"sets an unknown buffer or an offset beyond its end");
++        for (size_t i = 0; i < command.bindings.size(); ++i) {
++            if (command.bindings[i].index != index || command.bindings[i].fragment != fragment) continue;
++            command.bindings.erase(command.bindings.begin() + i);
++            break;
++        }
++        if (b) command.bindings.push_back({b, offset, stride, (uint8_t)index, fragment});
++    });
++}
++
++@implementation NMV2IndirectCommandBuffer
+++ (const char *)nmV2ReferenceIOGPUClassName { return nullptr; }
++- (NSUInteger)size {
++    NMV2IndirectContents *c = nm_v2_indirect_contents(self);
++    return c->_slots.size();
++}
++- (void)resetWithRange:(NSRange)range {
++    NMV2IndirectContents *c = nm_v2_indirect_contents(self);
++    if (nm_v2_indirect_holds(c, range)) nm_v2_indirect_reset(c, range, nil);
++}
++- (id<MTLIndirectRenderCommand>)indirectRenderCommandAtIndex:(NSUInteger)index {
++    NMV2IndirectContents *c = nm_v2_indirect_contents(self);
++    if (index >= c->_slots.size()) return nil;
++    NMV2IndirectRenderCommand *r = [[NMV2IndirectRenderCommand alloc] init];
++    r->_contents = c;
++    r->_index = index;
++    return r;
++}
++- (id<MTLIndirectComputeCommand>)indirectComputeCommandAtIndex:(NSUInteger)index {
++    NMV2IndirectContents *c = nm_v2_indirect_contents(self);
++    if (index >= c->_slots.size()) return nil;
++    NMV2IndirectComputeCommand *r = [[NMV2IndirectComputeCommand alloc] init];
++    r->_contents = c;
++    r->_index = index;
++    return r;
++}
++@end
++
++// Setters that only keep a value of the command.
++#define NMV2_INDIRECT_KEEP(...) nm_v2_indirect_change(_contents, _index, [&](NMV2IndirectCommand &command) { __VA_ARGS__; })
++
++@implementation NMV2IndirectRenderCommand
+++ (const char *)nmV2ReferenceIOGPUClassName { return nullptr; }
++- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
++    if (_contents->_descriptor.inheritPipelineState) {
++        NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"sets a pipeline, but its command buffer inherits the pipeline"));
++        return;
++    }
++    NMV2_INDIRECT_KEEP(command.pipeline = pipelineState);
++}
++- (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
++    nm_v2_indirect_bind(_contents, _index, buffer, offset, kNMV2BufferLayoutStrideDynamic, index, NO, _contents->_descriptor.maxVertexBufferBindCount);
++}
++- (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
++    nm_v2_indirect_bind(_contents, _index, buffer, offset, stride, index, NO, _contents->_descriptor.maxVertexBufferBindCount);
++}
++- (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
++    nm_v2_indirect_bind(_contents, _index, buffer, offset, kNMV2BufferLayoutStrideDynamic, index, YES, _contents->_descriptor.maxFragmentBufferBindCount);
++}
++- (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance {
++    if (!(_contents->_descriptor.commandTypes & MTLIndirectCommandTypeDraw)) {
++        NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"draws, but the descriptor does not name this type"));
++        return;
++    }
++    NMV2_INDIRECT_KEEP(command.kind = kNMV2IndirectDraw; command.primitive = primitiveType; command.start = vertexStart; command.count = vertexCount;
++                       command.instances = instanceCount; command.baseInstance = baseInstance; command.baseVertex = 0; command.indexBuffer = nil);
++}
++- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexCount:(NSUInteger)indexCount indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer
++            indexBufferOffset:(NSUInteger)indexBufferOffset instanceCount:(NSUInteger)instanceCount baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance {
++    __unsafe_unretained NMV2Buffer *b = nm_v2_as_buffer(indexBuffer);
++    if (!b || !(_contents->_descriptor.commandTypes & MTLIndirectCommandTypeDrawIndexed)) {
++        NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, b ? @"draws with an index, but the descriptor does not name this type" : @"draws with an unknown index buffer"));
++        return;
++    }
++    NMV2_INDIRECT_KEEP(command.kind = kNMV2IndirectDrawIndexed; command.primitive = primitiveType; command.start = 0; command.count = indexCount;
++                       command.indexType = indexType; command.indexBuffer = b; command.indexOffset = indexBufferOffset;
++                       command.instances = instanceCount; command.baseVertex = baseVertex; command.baseInstance = baseInstance);
++}
++- (void)drawPatches:(NSUInteger)numberOfPatchControlPoints patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
++    patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance
++    tessellationFactorBuffer:(id<MTLBuffer>)buffer tessellationFactorBufferOffset:(NSUInteger)offset tessellationFactorBufferInstanceStride:(NSUInteger)instanceStride {
++    NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"draws patches: not supported"));
++}
++- (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
++    patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer
++    controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance
++    tessellationFactorBuffer:(id<MTLBuffer>)buffer tessellationFactorBufferOffset:(NSUInteger)offset tessellationFactorBufferInstanceStride:(NSUInteger)instanceStride {
++    NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"draws patches: not supported"));
++}
++- (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index { NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"sets something for an object function: not supported")); }
++- (void)setObjectBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index { NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"sets something for an object function: not supported")); }
++- (void)setMeshBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index { NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"sets something for a mesh function: not supported")); }
++- (void)drawMeshThreadgroups:(MTLSize)grid threadsPerObjectThreadgroup:(MTLSize)object threadsPerMeshThreadgroup:(MTLSize)mesh { NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"draws with a mesh function: not supported")); }
++- (void)drawMeshThreads:(MTLSize)grid threadsPerObjectThreadgroup:(MTLSize)object threadsPerMeshThreadgroup:(MTLSize)mesh { NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"draws with a mesh function: not supported")); }
++- (void)setBarrier { NMV2_INDIRECT_KEEP(command.barrier = YES); }
++- (void)clearBarrier { NMV2_INDIRECT_KEEP(command.barrier = NO); }
++- (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState { NMV2_INDIRECT_KEEP(command.depthStencil = depthStencilState); }
++- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp { NMV2_INDIRECT_KEEP(command.depthBias = depthBias; command.slopeScale = slopeScale; command.biasClamp = clamp); }
++- (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode { NMV2_INDIRECT_KEEP(command.clipMode = depthClipMode); }
++- (void)setCullMode:(MTLCullMode)cullMode { NMV2_INDIRECT_KEEP(command.cull = cullMode); }
++- (void)setFrontFacingWinding:(MTLWinding)winding { NMV2_INDIRECT_KEEP(command.winding = winding); }
++- (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode { NMV2_INDIRECT_KEEP(command.fill = fillMode); }
++- (void)reset { nm_v2_indirect_reset(_contents, NSMakeRange(_index, 1), nil); }
++@end
++
++@implementation NMV2IndirectComputeCommand
+++ (const char *)nmV2ReferenceIOGPUClassName { return nullptr; }
++- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipelineState {
++    if (_contents->_descriptor.inheritPipelineState) {
++        NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"sets a pipeline, but its command buffer inherits the pipeline"));
++        return;
++    }
++    NMV2_INDIRECT_KEEP(command.pipeline = pipelineState);
++}
++- (void)setKernelBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
++    nm_v2_indirect_bind(_contents, _index, buffer, offset, kNMV2BufferLayoutStrideDynamic, index, NO, _contents->_descriptor.maxKernelBufferBindCount);
++}
++- (void)setKernelBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
++    NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"gives a stride for a kernel's attributes: not supported"));
++}
++- (void)concurrentDispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
++    if (!(_contents->_descriptor.commandTypes & MTLIndirectCommandTypeConcurrentDispatch)) {
++        NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"dispatches threadgroups, but the descriptor does not name this type"));
++        return;
++    }
++    NMV2_INDIRECT_KEEP(command.kind = kNMV2IndirectGroups; command.grid = threadgroupsPerGrid; command.group = threadsPerThreadgroup);
++}
++- (void)concurrentDispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
++    if (!(_contents->_descriptor.commandTypes & MTLIndirectCommandTypeConcurrentDispatchThreads)) {
++        NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"dispatches threads, but the descriptor does not name this type"));
++        return;
++    }
++    NMV2_INDIRECT_KEEP(command.kind = kNMV2IndirectThreads; command.grid = threadsPerGrid; command.group = threadsPerThreadgroup);
++}
++- (void)setBarrier { NMV2_INDIRECT_KEEP(command.barrier = YES); }
++- (void)clearBarrier { NMV2_INDIRECT_KEEP(command.barrier = NO); }
++- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height { (void)width; (void)height; } // as for the encoder: kernels have no image blocks here
++- (void)reset { nm_v2_indirect_reset(_contents, NSMakeRange(_index, 1), nil); }
++- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
++    if (index >= kNMV2MaxComputeBufferSlots) {
++        NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"sets threadgroup memory at an unknown index"));
++        return;
++    }
++    NMV2_INDIRECT_KEEP(for (auto &m : command.groupMemory) if (m.first == index) { m.second = length; return; } command.groupMemory.push_back({(uint8_t)index, length}));
++}
++- (void)setStageInRegion:(MTLRegion)region { NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"sets a stage-in region: not supported")); }
++@end
++#undef NMV2_INDIRECT_KEEP
++
++static id<MTLIndirectCommandBuffer> nm_v2_new_indirect_command_buffer(id<MTLDevice> device, MTLIndirectCommandBufferDescriptor *descriptor, NSUInteger count) {
++    if (!nm_v2_indirect_commands() || !descriptor || count == 0 || count > kNMV2IndirectMaxCommands) return nil;
++    const NSUInteger render = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
++    const NSUInteger compute = MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
++    const NSUInteger types = (NSUInteger)descriptor.commandTypes;
++    if (types == 0 || ((types & ~render) != 0 && (types & ~compute) != 0)) {
++        nm_v2_oslog_err("indirect command buffer refused: command types 0x%lx", (unsigned long)types);
++        return nil;
++    }
++    id<MTLBuffer> buffer = [device newBufferWithLength:256 options:MTLResourceStorageModeShared]; // so that it can be named to an encoder like any buffer
++    if (!buffer || object_getClass(buffer) != [NMV2Buffer class]) return nil;
++    NMV2IndirectContents *c = [[NMV2IndirectContents alloc] init];
++    c->_descriptor = [descriptor copy];
++    c->_slots.resize(count);
++    objc_setAssociatedObject(buffer, &kNMV2IndirectContentsKey, c, OBJC_ASSOCIATION_RETAIN);
++    object_setClass(buffer, [NMV2IndirectCommandBuffer class]);
++    return (id<MTLIndirectCommandBuffer>)buffer;
++}
++
++static void nm_v2_indirect_error(NMV2CommandBuffer *commands, int32_t code, NSString *message) {
++    nm_v2_oslog_err("indirect commands: %s", message.UTF8String ?: "");
++    if (!commands) return;
++    NMV2_LOCK(commands) {
++        if (!commands->_error) commands->_error = nm_make_error(code, message);
++    }
++}
++// The commands as they are now have been put into `commands`. The lock is held.
++static void nm_v2_indirect_used(NMV2CommandBuffer *commands, NMV2IndirectContents *c, NSRange range) {
++    commands->_indirectUses.push_back({c, range, c->_now});
++}
++// At commit: has the program, or a blit command of another command buffer, changed since what was replayed?
++static void nm_v2_indirect_check(NMV2CommandBuffer *commands) {
++    for (const NMV2IndirectUse &use : commands->_indirectUses) {
++        BOOL stale = NO;
++        NMV2_LOCK_RAW(use.contents->_lock) {
++            for (NSUInteger i = use.range.location; i < NSMaxRange(use.range) && !stale; ++i) {
++                const NMV2IndirectSlot *slot = use.contents->_slots[i].get();
++                stale = slot && (slot->changed > use.when || (slot->changedGpu > use.when && slot->changedBy != commands->_globalTraceObjectID));
++            }
++        }
++        if (stale) {
++            nm_v2_indirect_error(commands, NM_V2_ERR_UNSUPPORTED, @"an indirect command buffer was changed after a command that uses it was encoded and before the commit");
++            break;
++        }
++    }
++    commands->_indirectUses.clear();
++}
++// The contents, if `range` lies in them; otherwise an error.
++static NMV2IndirectContents *nm_v2_indirect_open(NMV2CommandBuffer *commands, id buffer, NSRange range, BOOL compute) {
++    NMV2IndirectContents *c = nm_v2_indirect_contents(buffer);
++    const NSUInteger types = MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
++    if (!c) {
++        nm_v2_indirect_error(commands, NM_V2_ERR_INVALID_ARG, @"not an indirect command buffer of this driver");
++    } else if (!nm_v2_indirect_holds(c, range)) {
++        nm_v2_indirect_error(commands, NM_V2_ERR_INVALID_ARG, @"a range beyond the end of an indirect command buffer");
++    } else if (compute != ((c->_descriptor.commandTypes & types) != 0)) {
++        nm_v2_indirect_error(commands, NM_V2_ERR_INVALID_ARG, @"an indirect command buffer of the other kind (render, compute)");
++    } else {
++        return c;
++    }
++    return nil;
++}
++static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
++    return [NSString stringWithFormat:@"indirect command %lu %@", (unsigned long)index, problem];
++}
++
++@implementation NMV2RenderCommandEncoder (IndirectCommands)
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
++    if (!buffer || range.length == 0 || _ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return;
++    NMV2IndirectContents *c = nm_v2_indirect_open(_cmdBuf, buffer, range, NO);
++    if (!c) return;
++    MTLIndirectCommandBufferDescriptor *d = c->_descriptor;
++    const BOOL ownPipeline = !d.inheritPipelineState, ownBuffers = !d.inheritBuffers, ownDepth = !d.inheritDepthStencilState, ownBias = !d.inheritDepthBias,
++               ownClip = !d.inheritDepthClipMode, ownCull = !d.inheritCullMode, ownWinding = !d.inheritFrontFacingWinding, ownFill = !d.inheritTriangleFillMode;
++    // The encoder's own state, to be there again afterwards.
++    __strong NMV2RenderPipelineState *pipeline = _pipeline;
++    __strong NMV2DepthStencilState *depthStencil = _depthStencil;
++    const float bias = _depthBias, slope = _depthSlopeScale, clamp = _depthBiasClamp;
++    const uint32_t clip = _depthClipClamp, cull = _cullMode, winding = _frontFacingCw, fill = _fillMode;
++    struct { // what is bound is kept by the command buffer
++        __unsafe_unretained NMV2Buffer *vb[kNMV2MaxComputeBufferSlots], *fb[kNMV2MaxComputeBufferSlots];
++        __unsafe_unretained NMV2TransientBO *vt[kNMV2MaxComputeBufferSlots], *ft[kNMV2MaxComputeBufferSlots];
++        uint64_t vo[kNMV2MaxComputeBufferSlots], vs[kNMV2MaxComputeBufferSlots], fo[kNMV2MaxComputeBufferSlots], fs[kNMV2MaxComputeBufferSlots];
++        uint32_t strides[kNMV2MaxComputeBufferSlots], vMask, fMask, strideMask;
++    } was;
++    if (ownBuffers) {
++        for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
++            was.vb[i] = _slots->vertexBuffers[i]; was.vt[i] = _slots->vertexTransientBuffers[i]; was.vo[i] = _slots->vertexOffsets[i]; was.vs[i] = _slots->vertexSizes[i];
++            was.fb[i] = _slots->fragmentBuffers[i]; was.ft[i] = _slots->fragmentTransientBuffers[i]; was.fo[i] = _slots->fragmentOffsets[i]; was.fs[i] = _slots->fragmentSizes[i];
++            was.strides[i] = _slots->vertexAttributeStrides[i];
++        }
++        was.vMask = _vsBufMask; was.fMask = _fsBufMask; was.strideMask = _vsStrideMask;
++    }
++    nm_v2_cb_retain_fast(_cmdBuf, buffer);
++    NMV2_LOCK_RAW(c->_lock) {
++        nm_v2_indirect_used(_cmdBuf, c, range);
++        for (NSUInteger at = range.location; at < NSMaxRange(range); ++at) {
++            const NMV2IndirectSlot *slot = c->_slots[at].get();
++            if (!slot) continue;
++            const NMV2IndirectCommand &command = slot->command;
++            NSString *problem = command.problem;
++            if (!problem && command.kind == kNMV2IndirectNothing) continue;
++            if (!problem && ownPipeline && !command.pipeline) problem = @"has no pipeline";
++            if (problem) {
++                [self _recordError:NM_V2_ERR_UNSUPPORTED message:nm_v2_indirect_what(at, problem)];
++                break;
++            }
++            if (command.barrier) [self memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures) afterStages:(MTLRenderStageVertex | MTLRenderStageFragment) beforeStages:MTLRenderStageVertex];
++            if (ownPipeline) [self setRenderPipelineState:command.pipeline];
++            if (ownBuffers) {
++                uint32_t vertexBits = 0u, fragmentBits = 0u, strideBits = 0u;
++                for (const NMV2IndirectBinding &b : command.bindings) {
++                    if (b.fragment) {
++                        [self setFragmentBuffer:b.buffer offset:b.offset atIndex:b.index];
++                        fragmentBits |= 1u << b.index;
++                    } else {
++                        [self setVertexBuffer:b.buffer offset:b.offset attributeStride:b.stride atIndex:b.index];
++                        vertexBits |= 1u << b.index;
++                        if (b.stride != kNMV2BufferLayoutStrideDynamic) strideBits |= 1u << b.index;
++                    }
++                }
++                for (uint32_t rest = _vsBufMask & ~vertexBits; rest; rest &= rest - 1u) [self setVertexBuffer:nil offset:0 atIndex:(NSUInteger)__builtin_ctz(rest)];
++                for (uint32_t rest = _fsBufMask & ~fragmentBits; rest; rest &= rest - 1u) [self setFragmentBuffer:nil offset:0 atIndex:(NSUInteger)__builtin_ctz(rest)];
++                for (uint32_t rest = _vsStrideMask & ~strideBits; rest; rest &= rest - 1u) [self _setVertexAttributeStride:kNMV2BufferLayoutStrideDynamic atIndex:(NSUInteger)__builtin_ctz(rest)];
++            }
++            if (ownDepth) [self setDepthStencilState:command.depthStencil];
++            if (ownBias) [self setDepthBias:command.depthBias slopeScale:command.slopeScale clamp:command.biasClamp];
++            if (ownClip) [self setDepthClipMode:command.clipMode];
++            if (ownCull) [self setCullMode:command.cull];
++            if (ownWinding) [self setFrontFacingWinding:command.winding];
++            if (ownFill) [self setTriangleFillMode:command.fill];
++            if (command.kind == kNMV2IndirectDraw) {
++                [self drawPrimitives:command.primitive vertexStart:command.start vertexCount:command.count instanceCount:command.instances baseInstance:command.baseInstance];
++            } else {
++                [self drawIndexedPrimitives:command.primitive indexCount:command.count indexType:command.indexType indexBuffer:command.indexBuffer
++                          indexBufferOffset:command.indexOffset instanceCount:command.instances baseVertex:command.baseVertex baseInstance:command.baseInstance];
++            }
++        }
++    }
++    if (![self _flushPendingIndexedDraws]) return;
++    if (ownBuffers) {
++        _vsDirtyBufMask |= _vsBufMask | was.vMask;
++        _fsDirtyBufMask |= _fsBufMask | was.fMask;
++        for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
++            _slots->vertexBuffers[i] = was.vb[i]; _slots->vertexTransientBuffers[i] = was.vt[i]; _slots->vertexOffsets[i] = was.vo[i]; _slots->vertexSizes[i] = was.vs[i];
++            _slots->fragmentBuffers[i] = was.fb[i]; _slots->fragmentTransientBuffers[i] = was.ft[i]; _slots->fragmentOffsets[i] = was.fo[i]; _slots->fragmentSizes[i] = was.fs[i];
++            _slots->vertexAttributeStrides[i] = was.strides[i];
++        }
++        _vsBufMask = was.vMask; _fsBufMask = was.fMask; _vsStrideMask = was.strideMask;
++        _vertexBuffersDirty = YES;
++    }
++    if (ownPipeline && _pipeline != pipeline) {
++        if (pipeline) {
++            [self setRenderPipelineState:pipeline];
++        } else {
++            _pipeline = nil;
++            _pipelineStateDirty = _viewportScissorDirty = _depthBiasDirty = _vertexBuffersDirty = _vsBindlessDirty = _fsBindlessDirty = YES;
++        }
++    }
++    if (ownDepth) [self setDepthStencilState:depthStencil];
++    if (ownBias) [self setDepthBias:bias slopeScale:slope clamp:clamp];
++    if (ownClip && _depthClipClamp != clip) {
++        _depthClipClamp = clip;
++        _depthBiasDirty = YES;
++    }
++    if (_cullMode != cull || _frontFacingCw != winding || _fillMode != fill) {
++        _cullMode = cull;
++        _frontFacingCw = winding;
++        _fillMode = fill;
++        _pipelineStateDirty = _vertexBuffersDirty = YES; // both, as setCullMode: does
++    }
++}
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer indirectBuffer:(id<MTLBuffer>)rangeBuffer indirectBufferOffset:(NSUInteger)offset {
++    (void)rangeBuffer; (void)offset;
++    if (buffer) nm_v2_indirect_error(_cmdBuf, NM_V2_ERR_UNSUPPORTED, @"a range of indirect commands that is read from a buffer: not supported");
++}
++@end
++
++@implementation NMV2DeferredRenderCommandEncoder (IndirectCommands)
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
++    [self _push:^(NMV2RenderCommandEncoder *e) { [e executeCommandsInBuffer:buffer withRange:range]; }];
++}
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer indirectBuffer:(id<MTLBuffer>)rangeBuffer indirectBufferOffset:(NSUInteger)offset {
++    [self _push:^(NMV2RenderCommandEncoder *e) { [e executeCommandsInBuffer:buffer indirectBuffer:rangeBuffer indirectBufferOffset:offset]; }];
++}
++@end
++
++@implementation NMV2ComputeCommandEncoder (IndirectCommands)
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
++    if (!buffer || range.length == 0 || !_cmdBuf || !_cmdBuf->_batch) return;
++    NMV2IndirectContents *c = nm_v2_indirect_open(_cmdBuf, buffer, range, YES);
++    if (!c) return;
++    const BOOL ownPipeline = !c->_descriptor.inheritPipelineState, ownBuffers = !c->_descriptor.inheritBuffers;
++    __strong NMV2ComputePipelineState *pipeline = _pipeline;
++    __unsafe_unretained NMV2Buffer *buffers[kNMV2MaxComputeBufferSlots];
++    __unsafe_unretained NMV2TransientBO *transients[kNMV2MaxComputeBufferSlots];
++    __strong NSData *inlines[kNMV2MaxComputeBufferSlots];
++    uint64_t offsets[kNMV2MaxComputeBufferSlots], sizes[kNMV2MaxComputeBufferSlots], memory[kNMV2MaxComputeBufferSlots];
++    const uint32_t mask = _csBufMask;
++    for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
++        buffers[i] = _boundBuffers[i]; transients[i] = _boundTransientBuffers[i]; inlines[i] = _boundInlineBytes[i];
++        offsets[i] = _boundOffsets[i]; sizes[i] = _boundSizes[i]; memory[i] = _threadgroupMemLengths[i];
++    }
++    nm_v2_cb_retain_fast(_cmdBuf, buffer);
++    NMV2_LOCK_RAW(c->_lock) {
++        nm_v2_indirect_used(_cmdBuf, c, range);
++        for (NSUInteger at = range.location; at < NSMaxRange(range); ++at) {
++            const NMV2IndirectSlot *slot = c->_slots[at].get();
++            if (!slot) continue;
++            const NMV2IndirectCommand &command = slot->command;
++            NSString *problem = command.problem;
++            if (!problem && command.kind == kNMV2IndirectNothing) continue;
++            if (!problem && ownPipeline && !command.pipeline) problem = @"has no pipeline";
++            if (problem) {
++                nm_v2_indirect_error(_cmdBuf, NM_V2_ERR_UNSUPPORTED, nm_v2_indirect_what(at, problem));
++                break;
++            }
++            if (command.barrier) [self memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)];
++            if (ownPipeline) [self setComputePipelineState:command.pipeline];
++            if (ownBuffers) {
++                uint32_t bits = 0u;
++                for (const NMV2IndirectBinding &b : command.bindings) {
++                    [self setBuffer:b.buffer offset:b.offset atIndex:b.index];
++                    bits |= 1u << b.index;
++                }
++                for (uint32_t rest = _csBufMask & ~bits; rest; rest &= rest - 1u) [self setBuffer:nil offset:0 atIndex:(NSUInteger)__builtin_ctz(rest)];
++            }
++            for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) { // the command's own lengths, or the encoder's
++                NSUInteger length = (NSUInteger)memory[i];
++                for (const auto &m : command.groupMemory) if (m.first == i) length = m.second;
++                [self setThreadgroupMemoryLength:length atIndex:i];
++            }
++            if (command.kind == kNMV2IndirectGroups) [self dispatchThreadgroups:command.grid threadsPerThreadgroup:command.group];
++            else [self dispatchThreads:command.grid threadsPerThreadgroup:command.group];
++        }
++    }
++    for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) [self setThreadgroupMemoryLength:(NSUInteger)memory[i] atIndex:i];
++    if (ownBuffers) {
++        for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
++            _boundBuffers[i] = buffers[i]; _boundTransientBuffers[i] = transients[i]; _boundInlineBytes[i] = inlines[i];
++            _boundOffsets[i] = offsets[i]; _boundSizes[i] = sizes[i];
++        }
++        _csDirtyBufMask |= _csBufMask | mask;
++        _csBufMask = mask;
++    }
++    if (ownPipeline && _pipeline != pipeline) {
++        if (pipeline) {
++            [self setComputePipelineState:pipeline];
++        } else {
++            _pipeline = nil;
++            _computePipelineDirty = _csBindlessDirty = YES;
++            _hasLastDpWords = NO;
++        }
++    }
++}
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer indirectBuffer:(id<MTLBuffer>)rangeBuffer indirectBufferOffset:(NSUInteger)offset {
++    (void)rangeBuffer; (void)offset;
++    if (buffer) nm_v2_indirect_error(_cmdBuf, NM_V2_ERR_UNSUPPORTED, @"a range of indirect commands that is read from a buffer: not supported");
++}
++@end
++
++// These take effect when they are encoded. Command buffers committed in another order than encoded are noticed by nm_v2_indirect_check.
++@implementation NMV2BlitCommandEncoder (IndirectCommands)
++- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
++    if (!buffer || !_cmdBuf) return;
++    NMV2IndirectContents *c = nm_v2_indirect_contents(buffer);
++    if (!c || !nm_v2_indirect_holds(c, range)) return nm_v2_indirect_error(_cmdBuf, NM_V2_ERR_INVALID_ARG, @"resetCommandsInBuffer: beyond the end, or not an indirect command buffer");
++    nm_v2_indirect_reset(c, range, _cmdBuf);
++    NMV2_LOCK_RAW(c->_lock) { nm_v2_indirect_used(_cmdBuf, c, range); }
++}
++- (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source sourceRange:(NSRange)sourceRange destination:(id<MTLIndirectCommandBuffer>)destination destinationIndex:(NSUInteger)destinationIndex {
++    if (!source || !destination || !_cmdBuf) return;
++    NMV2IndirectContents *from = nm_v2_indirect_contents(source), *to = nm_v2_indirect_contents(destination);
++    const NSRange target = NSMakeRange(destinationIndex, sourceRange.length);
++    if (!from || !to || !nm_v2_indirect_holds(from, sourceRange) || !nm_v2_indirect_holds(to, target)) return nm_v2_indirect_error(_cmdBuf, NM_V2_ERR_INVALID_ARG, @"copyIndirectCommandBuffer: beyond the end, or not an indirect command buffer");
++    MTLIndirectCommandBufferDescriptor *a = from->_descriptor, *b = to->_descriptor;
++    if (a.commandTypes != b.commandTypes || a.inheritPipelineState != b.inheritPipelineState || a.inheritBuffers != b.inheritBuffers) return nm_v2_indirect_error(_cmdBuf, NM_V2_ERR_INVALID_ARG, @"copyIndirectCommandBuffer: between command buffers of different descriptors");
++    std::vector<NMV2IndirectCommand> commands(sourceRange.length);
++    NMV2_LOCK_RAW(from->_lock) {
++        for (NSUInteger i = 0; i < sourceRange.length; ++i) if (from->_slots[sourceRange.location + i]) commands[i] = from->_slots[sourceRange.location + i]->command;
++        nm_v2_indirect_used(_cmdBuf, from, sourceRange);
++    }
++    NMV2_LOCK_RAW(to->_lock) {
++        for (NSUInteger i = 0; i < target.length; ++i) {
++            std::unique_ptr<NMV2IndirectSlot> &slot = to->_slots[target.location + i];
++            if (!slot) slot.reset(new NMV2IndirectSlot());
++            std::swap(slot->command, commands[i]); // the old one is released after the lock
++            nm_v2_indirect_touch(to, *slot, _cmdBuf);
++        }
++        nm_v2_indirect_used(_cmdBuf, to, target);
++    }
++}
++- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range { // nothing to gain here
++    if (!buffer || !_cmdBuf) return;
++    NMV2IndirectContents *c = nm_v2_indirect_contents(buffer);
++    if (!c || !nm_v2_indirect_holds(c, range)) nm_v2_indirect_error(_cmdBuf, NM_V2_ERR_INVALID_ARG, @"optimizeIndirectCommandBuffer: beyond the end, or not an indirect command buffer");
++}
++@end
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 301dc1c..11bea4e 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -893,6 +893,15 @@ static inline BOOL nm_v2_disable_bindless_skip(void) {
+     return sDisabled;
+ }
+ 
++// NATIVE_METAL_INDIRECT_COMMANDS=1: indirect command buffers, encoded by the program on the CPU (IndirectCommands.inc).
++static inline BOOL nm_v2_indirect_commands(void) {
++    static const BOOL sEnabled = []() {
++        const char *e = getenv("NATIVE_METAL_INDIRECT_COMMANDS");
++        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++    }();
++    return sEnabled;
++}
++
+ // interpolate_at_center, _centroid, _offset and _sample always work; NATIVE_METAL_PULL_MODEL=1 also tells programs so (supportsPullModelInterpolation).
+ static inline BOOL nm_v2_pull_model(void) {
+     static const BOOL sEnabled = []() {
+@@ -8393,6 +8402,31 @@ @interface NMV2Buffer : NMV2Object <MTLBuffer> {
+ @property(copy, nullable) NSString *label;
+ @end
+ 
++// Indirect command buffers (IndirectCommands.inc), only with NATIVE_METAL_INDIRECT_COMMANDS=1.
++@class NMV2IndirectContents;
++struct NMV2IndirectUse { // commands that were put into a command buffer
++    NMV2IndirectContents *contents;
++    NSRange range;
++    uint64_t when;
++};
++@interface NMV2IndirectCommandBuffer : NMV2Buffer <MTLIndirectCommandBuffer>
++@end
++@interface NMV2IndirectRenderCommand : NMV2Object <MTLIndirectRenderCommand> {
++@public
++    NMV2IndirectContents *_contents;
++    NSUInteger _index;
++}
++@end
++@interface NMV2IndirectComputeCommand : NMV2Object <MTLIndirectComputeCommand> {
++@public
++    NMV2IndirectContents *_contents;
++    NSUInteger _index;
++}
++@end
++static id<MTLIndirectCommandBuffer> nm_v2_new_indirect_command_buffer(id<MTLDevice> device, MTLIndirectCommandBufferDescriptor *descriptor, NSUInteger count);
++@class NMV2CommandBuffer;
++static void nm_v2_indirect_check(NMV2CommandBuffer *commands);
++
+ // Ray tracing (RayTracing.inc), only in the apps the user chose and in processes started with NATIVE_METAL_RAY_TRACING=1 (RayApps.h).
+ @interface NMV2AccelerationStructure : NMV2Buffer <MTLAccelerationStructure>
+ @end
+@@ -10044,6 +10078,7 @@ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+     BOOL _rayStrip;              // the next render encoder is the real one, for a strip (RayRender.inc)
+     BOOL _raySysmem;             // and draws straight into memory
+     std::vector<std::pair<NmV2CommandBatch *, NMV2Buffer *>> _rayTables; // function tables that draws use: what is bound to them counts at commit
++    std::vector<NMV2IndirectUse> _indirectUses; // to be compared at commit (IndirectCommands.inc)
+     BOOL _hasEventWaits;
+     BOOL _retainedReferences;
+     uint32_t _diagDrawCount;
+@@ -18058,7 +18093,7 @@ - (NSUInteger)maxTotalThreadsPerThreadgroup {
+ // As on every Apple GPU: programs, Metal Performance Shaders among them, add up at most 64 partial results of a group this wide.
+ - (NSUInteger)threadExecutionWidth { return 32; }
+ - (NSUInteger)staticThreadgroupMemoryLength { return _sharedSizeBytes; }
+-- (BOOL)supportIndirectCommandBuffers { return NO; }
++- (BOOL)supportIndirectCommandBuffers { return nm_v2_indirect_commands(); } // every pipeline can be used so
+ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
+ - (NSInteger)shaderValidationState { return 0; }
+ - (NSInteger)textureWriteRoundingMode { return 0; }
+@@ -18233,7 +18268,7 @@ - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)imageblockDimensions
+     (void)imageblockDimensions;
+     return 0;
+ }
+-- (BOOL)supportIndirectCommandBuffers { return NO; }
++- (BOOL)supportIndirectCommandBuffers { return nm_v2_indirect_commands(); } // every pipeline can be used so
+ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
+ - (NSInteger)shaderValidationState { return 0; }
+ - (NSInteger)textureWriteRoundingMode { return 0; }
+@@ -21794,6 +21829,7 @@ - (void)_runCommitTimeUboCopies {
+     }
+ }
+ - (void)commit {
++    if (!_indirectUses.empty()) nm_v2_indirect_check(self);
+     if (_queue) {
+         static dispatch_once_t inlineCommitOnce;
+         static BOOL inlineCommitEnabled = YES;
+@@ -36270,8 +36306,8 @@ - (void)setMetalAssertionsEnabled:(BOOL)enabled { (void)enabled; }
+ - (BOOL)supportsTessellation { return NO; }
+ - (BOOL)supportsIndirectTessellation { return NO; }
+ - (BOOL)supportsIndirectStageInRegion { return NO; }
+-- (BOOL)supportsGFXIndirectCommandBuffers { return NO; }
+-- (BOOL)supportsCMPIndirectCommandBuffers { return NO; }
++- (BOOL)supportsGFXIndirectCommandBuffers { return nm_v2_indirect_commands(); }
++- (BOOL)supportsCMPIndirectCommandBuffers { return nm_v2_indirect_commands(); }
+ - (BOOL)supports3DBCTextures { return NO; }
+ - (BOOL)supportsBinaryLibraries { return NO; }
+ - (BOOL)supportsStatefulDynamicLibraries { return NO; }
+@@ -36298,18 +36334,17 @@ - (BOOL)supportsRayTracingCurves { return NO; }
+ - (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
+     return [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self descriptors:arguments];
+ }
+-// No indirect command buffers (supportsGFX/CMPIndirectCommandBuffers == NO), no ray tracing.
+ - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+                                                        maxCommandCount:(NSUInteger)maxCount
+                                                                options:(MTLResourceOptions)options {
+-    (void)descriptor; (void)maxCount; (void)options;
+-    return nil;
++    (void)options;
++    return nm_v2_new_indirect_command_buffer((id<MTLDevice>)self, descriptor, maxCount);
+ }
+ - (id)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+                                     maxCount:(NSUInteger)maxCount
+                                      options:(MTLResourceOptions)options {
+-    (void)descriptor; (void)maxCount; (void)options;
+-    return nil;
++    (void)options;
++    return nm_v2_new_indirect_command_buffer((id<MTLDevice>)self, descriptor, maxCount);
+ }
+ - (id)newIndirectRenderCommandEncoderWithBuffer:(id<MTLBuffer>)buffer {
+     (void)buffer;
+@@ -36514,6 +36549,7 @@ static void nm_v2_register_spi_protocols(void) {
+     });
+ }
+ 
++#include "IndirectCommands.inc"
+ #include "RayTracing.inc"
+ 
+ static Class nm_v2_metal_device_class(void) {

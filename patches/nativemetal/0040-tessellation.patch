@@ -1,0 +1,1735 @@
+SPDX-License-Identifier: MIT
+The stages, registers and packets follow Mesa's ir3 (ir3_nir_lower_tess.c) and turnip (MIT); the rest written for this driver.
+
+With NATIVE_METAL_TESSELLATION=1, on the Adreno 750: vertex functions with [[patch]] for triangles and quads, the four ways to draw patches, all
+partition modes, steps and formats. Without the switch they are refused with an error, as before.
+The chip wants a vertex and a hull shader in front; both are the driver's own and the same for every program. The program's function runs as the
+domain shader and fetches its vertex attributes itself. A pass with patches goes straight into memory, without tiles.
+Not included, with an error: patches in indirect command buffers, MTLBufferLayoutStrideDynamic. Ordinary pipelines and draws are word for word
+as before.
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index f9728d3..836a0a1 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -239,6 +239,10 @@ enum class AirArgKind : uint8_t {
+     VisibleFunctionTable,
+     AccelerationStructure,
+     IntersectionFunctionTable,
++    PatchCorners,   // patch_control_point<T>
++    PatchInput,     // an attribute per patch
++    PositionInPatch,
++    PatchId,
+ };
+ 
+ enum class AirInterpMode : uint8_t {
+@@ -297,6 +301,7 @@ struct AirArgMeta {
+     uint32_t struct_type_info_md_id = 0;
+     uint32_t array_type_info_md_id = 0;
+     std::vector<AirArgBufField> argbuf_fields;
++    std::vector<AirArgMeta> corner_attributes; // of PatchCorners: the members of T, in order
+ };
+ 
+ enum class AirOutputKind : uint8_t {
+@@ -351,6 +356,7 @@ struct AirEntryPointMeta {
+     uint32_t reqd_workgroup_size[3] = {0, 0, 0};
+     uint32_t max_total_threads_per_threadgroup = 0;
+     bool early_fragment_tests = false; // [[early_fragment_tests]]
++    uint32_t patch = 0, patch_corners = 0; // [[patch(triangle, 3)]]: 1, [[patch(quad, 16)]]: 2; and the number of corners, 0 if not said
+     std::vector<std::string> tags; // of an intersection function: "air.triangle" or "air.bounding_box", then "air.instancing"...
+ };
+ 
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+index 1ee3752..88cff6a 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -55,6 +55,7 @@ struct LoweringOptions {
+     bool fs_desc_set_1 = false;
+     bool single_sample = false;
+     bool per_sample = false;
++    bool tessellation = false; // NM_AIR_FLAG_TESSELLATION
+     bool tier2_argbuf = false;
+     bool capture_nir = false;
+     bool capture_disasm = false;
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 490ba48..34ea4f5 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -62,6 +62,7 @@ enum NmAirCompileFlags {
+     NM_AIR_FLAG_RAY_TRACING      = 1u << 10, /* Lower ray tracing in kernels, vertex and fragment functions (cpp/ray); without it such shaders are refused */
+     NM_AIR_FLAG_DRAW_SLOTS       = 1u << 12, /* Kernels may encode draws (draw_slots.h); vertex functions keep the constants free that such draws write */
+     NM_AIR_FLAG_RAY_HARDWARE     = 1u << 11, /* Kernels ask the Adreno 750's ray tracing instruction where a structure has nodes for it (cpp/ray/HARDWARE.md) */
++    NM_AIR_FLAG_TESSELLATION     = 1u << 14, /* [[patch]] vertex functions become domain shaders (tessellation.h); without it they are refused */
+     NM_AIR_FLAG_PER_SAMPLE       = 1u << 13, /* Fragment functions that ask for their sample run once per sample (needs one of the RASTER_SAMPLES flags) */
+ };
+ 
+@@ -603,6 +604,21 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+ 
+ void        nm_air_shader_free(NmAirCompiledShader *shader);
+ 
++/* Whether a vertex function draws patches: out_kind 0 no, 1 triangles, 2 quads; out_corners as the function says it, 0 if it does not. */
++NmAirStatus nm_air_metallib_patch(const uint8_t *metallib_bytes, size_t metallib_size, const char *function_name,
++                                  uint32_t *out_kind, uint32_t *out_corners);
++
++/* The driver's own vertex (hull = 0) and hull shader (1) that stand before a [[patch]] function (tessellation.h). Free with free(). */
++typedef struct NmAirTessStage {
++    uint8_t *ir3_bytes;
++    uint32_t ir3_byte_count;
++    uint32_t constlen_vec4s, instrlen_blocks, full_regs, half_regs, branchstack;
++    uint32_t early_preamble, double_threadsize;
++    uint32_t vertex_id_regid, instance_id_regid, primitive_id_regid, rel_patch_id_regid, header_regid;
++    char    *disasm_utf8;  /* with want_disasm */
++} NmAirTessStage;
++NmAirStatus nm_air_tess_stage(NmAirCompiler *compiler, int hull, int quad, int want_disasm, NmAirTessStage *out_stage);
++
+ /* Pure-C A740 VS -> VPC -> FS linkage helper matching Mesa ir3_link_shaders + tu_pipeline.cc. */
+ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
+                               const NmAirReflection *fs,
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index 59faa42..1c5d6df 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -38,7 +38,7 @@ constexpr uint32_t kSemanticCompileFlagsMask =
+     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+     NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_RAY_TRACING | NM_AIR_FLAG_RAY_HARDWARE |
+-    NM_AIR_FLAG_DRAW_SLOTS | NM_AIR_FLAG_PER_SAMPLE;
++    NM_AIR_FLAG_DRAW_SLOTS | NM_AIR_FLAG_PER_SAMPLE | NM_AIR_FLAG_TESSELLATION;
+ 
+ std::atomic<uint64_t> g_tmp_seq{1};
+ 
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+index 9365679..7506461 100644
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -224,6 +224,21 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+                 arg.has_location_index = true;
+                 ++i;
+             }
++        } else if (key == "air.patch_control_point_input") {
++            arg.kind = AirArgKind::PatchCorners;
++            for (; i < node.operands.size(); ++i) {
++                const AirMetadata *member = get_md(mod, node.operands[i]);
++                if (!member || member->kind != MdKind::Node) continue;
++                std::string what;
++                if (!member->operands.empty() && md_is_string(mod, member->operands[0], what) && what == "air.location_index")
++                    arg.corner_attributes.push_back(parse_arg_node(mod, *member));
++            }
++        } else if (key == "air.patch_input") {
++            arg.kind = AirArgKind::PatchInput;
++        } else if (key == "air.position_in_patch") {
++            arg.kind = AirArgKind::PositionInPatch;
++        } else if (key == "air.patch_id") {
++            arg.kind = AirArgKind::PatchId;
+         } else if (key == "air.front_facing") {
+             arg.kind = AirArgKind::FrontFacing;
+         } else if (key == "air.sample_id") {
+@@ -549,6 +564,13 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
+             if (!extra || extra->kind != MdKind::Node || extra->operands.empty()) continue;
+             std::string tag;
+             if (md_is_string(mod, extra->operands[0], tag)) {
++                if (tag == "air.patch" && stage == AirStage::Vertex) {
++                    std::string what;
++                    uint64_t corners = 0;
++                    if (extra->operands.size() >= 2 && md_is_string(mod, extra->operands[1], what)) ep.patch = what == "quad" ? 2u : what == "triangle" ? 1u : 3u;
++                    if (extra->operands.size() >= 4 && md_is_string(mod, extra->operands[2], what) && what == "air.patch_control_point" &&
++                        md_is_uint(mod, extra->operands[3], corners)) ep.patch_corners = static_cast<uint32_t>(corners);
++                }
+                 if ((tag == "air.reqd_workgroup_size" || tag == "air.work_group_size") && extra->operands.size() >= 4) {
+                     uint64_t x = 0, y = 0, z = 0;
+                     if (md_is_uint(mod, extra->operands[1], x) &&
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index b662b2a..85a14fe 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -4,6 +4,8 @@
+ #include "ray_walk.hpp"
+ #include "draw_slots.h"
+ #include "ray_table.h"
++#include "tessellation.h"
++#include "compiler/nir/nir_format_convert.h"
+ #include "air_to_nir/bitcode_reader.hpp"
+ 
+ #include <algorithm>
+@@ -517,6 +519,15 @@ public:
+         if (entry_.stage == AirStage::Vertex) stage = MESA_SHADER_VERTEX;
+         else if (entry_.stage == AirStage::Fragment) stage = MESA_SHADER_FRAGMENT;
+ 
++        if (entry_.patch != 0u) {
++            if (!opts_.tessellation || entry_.patch > 2u) {
++                out.status = NM_AIR_ERR_UNSUPPORTED_STAGE;
++                out.error_detail = "[[patch]] vertex function " + entry_.func_name + ": this driver draws no patches";
++                return out;
++            }
++            stage = MESA_SHADER_TESS_EVAL;
++        }
++
+         b_ = nir_builder_init_simple_shader(stage, ir3_get_compiler_options(compiler_),
+                                             "%s", entry_.func_name.c_str());
+         b_.shader->info.internal = false;
+@@ -525,6 +536,11 @@ public:
+         b_.shader->info.num_ubos = 0;
+         b_.shader->info.num_ssbos = 0;
+         b_.shader->info.shared_size = 0;
++        if (stage == MESA_SHADER_TESS_EVAL) {
++            b_.shader->info.num_ubos = 1; // tess::Params
++            b_.shader->info.tess._primitive_mode = entry_.patch == 2u ? TESS_PRIMITIVE_QUADS : TESS_PRIMITIVE_TRIANGLES;
++            b_.shader->info.tess.tcs_vertices_out = 1;
++        }
+ 
+         if (stage == MESA_SHADER_COMPUTE) {
+             const bool has_fixed_ls =
+@@ -595,6 +611,7 @@ public:
+ 
+         // Bind entry function arguments (buffers, textures, samplers, system values, stage_in)
+         // using resolved FC predicates & dynamic [[color(expr)]]/[[texture(expr)]]/[[buffer(expr)]] indices!
++        if (stage == MESA_SHADER_TESS_EVAL) begin_patch();
+         std::unordered_map<uint32_t, AirVal> root_vals;
+         if (!bind_entry_args(*entry_fn, root_vals)) {
+             ralloc_free(b_.shader);
+@@ -1944,13 +1961,28 @@ private:
+                 av.ssa = cast_sysval_to_type(nir_load_vertex_id(&b_), tid);
+                 break;
+             case AirArgKind::InstanceId:
+-                av.ssa = cast_sysval_to_type(nir_load_instance_id(&b_), tid);
++                av.ssa = cast_sysval_to_type(entry_.patch ? patch_.instance : nir_load_instance_id(&b_), tid);
+                 break;
+             case AirArgKind::BaseVertex:
+                 av.ssa = cast_sysval_to_type(nir_load_base_vertex(&b_), tid);
+                 break;
+             case AirArgKind::BaseInstance:
+-                av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
++                av.ssa = cast_sysval_to_type(entry_.patch ? patch_.baseInstance : nir_load_base_instance(&b_), tid);
++                break;
++            case AirArgKind::PatchCorners: // only stands for them: see load_corner
++                if (!entry_.patch) return unsupported_arg(arg);
++                av = make_zero_val(tid);
++                break;
++            case AirArgKind::PatchInput:
++                if (!entry_.patch) return unsupported_arg(arg);
++                return patch_attribute(arg, tid, nullptr, av);
++            case AirArgKind::PositionInPatch:
++                if (!entry_.patch) return unsupported_arg(arg);
++                av.ssa = cast_sysval_to_type(nir_load_tess_coord(&b_), tid);
++                break;
++            case AirArgKind::PatchId:
++                if (!entry_.patch) return unsupported_arg(arg);
++                av.ssa = cast_sysval_to_type(patch_.id, tid);
+                 break;
+             case AirArgKind::Position:
+                 av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
+@@ -2364,6 +2396,8 @@ private:
+             b_.shader->info.fs.uses_sample_shading = true;
+     }
+ 
++#include "patches.inc"
++
+     nir_def *primitive_id_ = nullptr; // of a fragment, read once
+     nir_def *first_is_second_ = nullptr, *first_is_third_ = nullptr; // where the program's first vertex is among the rasteriser's corners
+     enum class Where { Center, Centroid, Sample, Offset };
+@@ -9231,6 +9265,11 @@ private:
+                     }
+                 }
+                 if (callee) {
++                    if (entry_.patch && callee->is_declaration && is_corner_function(callee->name)) {
++                        if (!load_corner(cargs, inst.type_id, res)) return false;
++                        if (inst.value_id != 0) vals[inst.value_id] = std::move(res);
++                        return true;
++                    }
+                     if (opts_.ray_hardware && !callee->is_declaration) {
+                         bool handled = false;
+                         if (!lower_ray_hardware(*callee, cargs, inst.type_id, res, handled)) return false;
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 008c84c..96931f6 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -87,7 +87,7 @@ constexpr uint32_t kHarvestSemanticFlagsMask =
+     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+     NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_RAY_TRACING | NM_AIR_FLAG_RAY_HARDWARE |
+-    NM_AIR_FLAG_DRAW_SLOTS | NM_AIR_FLAG_PER_SAMPLE;
++    NM_AIR_FLAG_DRAW_SLOTS | NM_AIR_FLAG_PER_SAMPLE | NM_AIR_FLAG_TESSELLATION;
+ 
+ std::mutex g_fc_harvest_mu;
+ std::unordered_set<std::string> g_fc_harvest_seen;
+@@ -1704,6 +1704,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     lopts.fs_desc_set_1 = (req->flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0;
+     lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
+     lopts.per_sample = (req->flags & NM_AIR_FLAG_PER_SAMPLE) != 0;
++    lopts.tessellation = (req->flags & NM_AIR_FLAG_TESSELLATION) != 0;
+     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
+     lopts.ray_tracing = (req->flags & NM_AIR_FLAG_RAY_TRACING) != 0;
+     lopts.ray_hardware = lopts.ray_tracing && (req->flags & NM_AIR_FLAG_RAY_HARDWARE) != 0;
+@@ -2323,6 +2324,36 @@ void nm_air_shader_free(NmAirCompiledShader *shader) {
+     std::memset(shader, 0, sizeof(*shader));
+ }
+ 
++NmAirStatus nm_air_metallib_patch(const uint8_t *metallib_bytes, size_t metallib_size, const char *function_name,
++                                  uint32_t *out_kind, uint32_t *out_corners) {
++    if (!out_kind || !out_corners) return NM_AIR_ERR_INVALID_ARGUMENT;
++    *out_kind = *out_corners = 0u;
++    nm::air::AirModule mod;
++    const nm::air::AirEntryPointMeta *entry = nullptr;
++    const NmAirStatus st = parse_metallib_entry(metallib_bytes, metallib_size, function_name, mod, entry);
++    if (st != NM_AIR_OK) return st;
++    *out_kind = entry->patch;
++    *out_corners = entry->patch_corners;
++    return NM_AIR_OK;
++}
++
++NmAirStatus nm_air_tess_stage(NmAirCompiler *compiler, int hull, int quad, int want_disasm, NmAirTessStage *out_stage) {
++    if (!compiler || !out_stage) return NM_AIR_ERR_INVALID_ARGUMENT;
++    std::memset(out_stage, 0, sizeof(*out_stage));
++#ifdef NM_AIR_HAS_MESA
++    if (!compiler->ir3_gfx) return NM_AIR_ERR_UNSUPPORTED_CHIP; // the parameters come through a constant buffer only on the Adreno 750
++    const std::string err = nm::air::build_tess_stage(compiler->ir3_gfx, hull != 0, quad != 0, want_disasm != 0, *out_stage);
++    if (err.empty()) return NM_AIR_OK;
++    std::free(out_stage->ir3_bytes);
++    std::memset(out_stage, 0, sizeof(*out_stage));
++    std::fprintf(stderr, "[NM-AIR] the shader before a patch function (%s): %s\n", hull ? "hull" : "vertex", err.c_str());
++    return NM_AIR_ERR_IR3_COMPILE_FAILED;
++#else
++    (void)hull; (void)quad; (void)want_disasm;
++    return NM_AIR_ERR_BACKEND_UNAVAILABLE;
++#endif
++}
++
+ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
+                               const NmAirReflection *fs,
+                               NmAirVsFsLinkage *out_link) {
+diff --git a/cpp/air-to-nir/src/air_to_nir_internal.hpp b/cpp/air-to-nir/src/air_to_nir_internal.hpp
+index 201ec13..35aa2d8 100644
+--- a/cpp/air-to-nir/src/air_to_nir_internal.hpp
++++ b/cpp/air-to-nir/src/air_to_nir_internal.hpp
+@@ -51,6 +51,9 @@ NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
+                                 const AirModule &mod,
+                                 const AirEntryPointMeta &entry,
+                                 const LoweringOptions &opts);
++
++// tess_stages.inc; gives what went wrong, or nothing
++std::string build_tess_stage(struct ir3_compiler *compiler, bool hull, bool quad, bool want_disasm, NmAirTessStage &out);
+ #endif
+ 
+ } // namespace nm::air
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index f8916c8..2fc9f1c 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include "draw_slots.h"
++#include "tessellation.h"
+ #include "air_to_nir_internal.hpp"
+ #include "air_to_nir/mtlb_parser.hpp"
+ 
+@@ -1169,7 +1170,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         sh_opts.real_wavesize = IR3_SINGLE_OR_DOUBLE;
+     }
+ 
+-    const bool keep_bases = opts.draw_slots && entry.stage == AirStage::Vertex;
++    const bool keep_bases = opts.draw_slots && entry.stage == AirStage::Vertex && !entry.patch;
+     if (keep_bases) { // the draws that shaders encode always write base vertex and base instance there
+         uint32_t dwords = draw_slots::kBasesRoomVec4 * 4u;
+         ir3_alloc_driver_params(&sh_opts.const_allocs, &dwords, compiler, MESA_SHADER_VERTEX);
+@@ -1206,6 +1207,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     }
+ 
+     struct ir3_shader_key key{};
++    if (entry.patch) key.tessellation = entry.patch == 2u ? IR3_TESS_QUADS : IR3_TESS_TRIANGLES;
+     struct ir3_shader_variant *v =
+         ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
+     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
+@@ -1406,6 +1408,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     } else if (entry.stage == AirStage::Vertex) {
+         refl.vs_vertex_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_VERTEX_ID);
+         refl.vs_instance_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_INSTANCE_ID);
++        if (entry.patch) { // what a domain shader gets instead
++            refl.vs_vertex_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_TESS_COORD);
++            refl.vs_instance_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_REL_PATCH_ID_IR3);
++        }
+         refl.vs_pos_regid = ir3_find_output_regid(v, VARYING_SLOT_POS);
+         refl.vs_psize_regid = ir3_find_output_regid(v, VARYING_SLOT_PSIZ);
+         refl.vs_layer_regid = ir3_find_output_regid(v, VARYING_SLOT_LAYER);
+@@ -1691,6 +1697,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+ }
+ 
+ } // namespace nm::air
++#include "tess_stages.inc"
+ 
+ #ifdef NM_AIR_HAS_MESA
+ // Before each compile, by the one who holds the compiler (NATIVE_METAL_WATCH).
+diff --git a/cpp/air-to-nir/src/patches.inc b/cpp/air-to-nir/src/patches.inc
+new file mode 100644
+index 0000000..7f8a943
+--- /dev/null
++++ b/cpp/air-to-nir/src/patches.inc
+@@ -0,0 +1,205 @@
++// SPDX-License-Identifier: MIT
++// patches.inc - part of class AirToNirLowerer (air_to_nir.cpp): what a [[patch]] vertex function is given (see tessellation.h).
++
++    struct { nir_def *place = nullptr, *id = nullptr, *instance = nullptr, *baseInstance = nullptr; } patch_; // set before the function's code
++
++    nir_def *patch_param(size_t at, uint32_t words) {
++        struct _nir_load_ubo_indices idx{};
++        idx.align_mul = 16u;
++        idx.align_offset = static_cast<uint32_t>(at) % 16u;
++        idx.range = sizeof(tess::Params);
++        return _nir_build_load_ubo(&b_, words, 32, nir_imm_int(&b_, 0), nir_imm_int(&b_, static_cast<int>(at)), idx);
++    }
++    nir_def *patch_address(size_t at) { return nir_pack_64_2x32(&b_, patch_param(at, 2)); }
++
++    // The number in a buffer that may be absent, then it is `otherwise`.
++    nir_def *index_from(size_t addressAt, nir_def *which, nir_def *wide, nir_def *otherwise) {
++        nir_def *va = patch_address(addressAt);
++        nir_if *given = nir_push_if(&b_, nir_ine_imm(&b_, va, 0));
++        nir_def *found;
++        if (!wide) {
++            found = load_table_words(nir_iadd(&b_, va, nir_u2u64(&b_, nir_ishl_imm(&b_, which, 2))), 1);
++        } else {
++            nir_if *w = nir_push_if(&b_, wide);
++            nir_def *a = load_table_words(nir_iadd(&b_, va, nir_u2u64(&b_, nir_ishl_imm(&b_, which, 2))), 1);
++            nir_push_else(&b_, w);
++            struct _nir_load_global_indices idx{};
++            idx.align_mul = 2u;
++            nir_def *n = nir_u2u32(&b_, _nir_build_load_global(&b_, 1, 16, nir_iadd(&b_, va, nir_u2u64(&b_, nir_ishl_imm(&b_, which, 1))), idx));
++            nir_pop_if(&b_, w);
++            found = nir_if_phi(&b_, a, n);
++        }
++        nir_pop_if(&b_, given);
++        return nir_if_phi(&b_, found, otherwise);
++    }
++
++    void begin_patch() {
++        nir_def *at = nir_iadd(&b_, patch_address(offsetof(tess::Params, records)), nir_u2u64(&b_, nir_imul_imm(&b_, nir_load_rel_patch_id_ir3(&b_), tess::kRecordBytes)));
++        struct _nir_load_global_indices idx{};
++        idx.align_mul = 16u;
++        nir_def *record = _nir_build_load_global(&b_, 3, 32, at, idx);
++        patch_.place = nir_channel(&b_, record, 0);
++        patch_.instance = nir_channel(&b_, record, 1);
++        patch_.baseInstance = nir_channel(&b_, record, 2);
++        patch_.id = index_from(offsetof(tess::Params, patchIndices), patch_.place, nullptr, patch_.place);
++    }
++
++    enum class Raw : uint8_t { Uint, Int, Unorm, Snorm, Float, Bgra, Snorm10, Unorm10, Float11, Float9 };
++    struct VertexFormat { uint8_t count, bits; Raw raw; };
++    static bool vertex_format(uint32_t f, VertexFormat &out) { // MTLVertexFormat
++        auto of = [&](uint32_t first, uint32_t bits, Raw raw, uint32_t least = 2u) { out = {static_cast<uint8_t>(f - first + least), static_cast<uint8_t>(bits), raw}; return true; };
++        if (f >= 1 && f <= 3) return of(1, 8, Raw::Uint);
++        if (f >= 4 && f <= 6) return of(4, 8, Raw::Int);
++        if (f >= 7 && f <= 9) return of(7, 8, Raw::Unorm);
++        if (f >= 10 && f <= 12) return of(10, 8, Raw::Snorm);
++        if (f >= 13 && f <= 15) return of(13, 16, Raw::Uint);
++        if (f >= 16 && f <= 18) return of(16, 16, Raw::Int);
++        if (f >= 19 && f <= 21) return of(19, 16, Raw::Unorm);
++        if (f >= 22 && f <= 24) return of(22, 16, Raw::Snorm);
++        if (f >= 25 && f <= 27) return of(25, 16, Raw::Float);
++        if (f >= 28 && f <= 31) return of(28, 32, Raw::Float, 1);
++        if (f >= 32 && f <= 35) return of(32, 32, Raw::Int, 1);
++        if (f >= 36 && f <= 39) return of(36, 32, Raw::Uint, 1);
++        switch (f) {
++            case 40: out = {4, 32, Raw::Snorm10}; return true;
++            case 41: out = {4, 32, Raw::Unorm10}; return true;
++            case 42: out = {4, 8, Raw::Bgra}; return true;
++            case 45: out = {1, 8, Raw::Uint}; return true;
++            case 46: out = {1, 8, Raw::Int}; return true;
++            case 47: out = {1, 8, Raw::Unorm}; return true;
++            case 48: out = {1, 8, Raw::Snorm}; return true;
++            case 49: out = {1, 16, Raw::Uint}; return true;
++            case 50: out = {1, 16, Raw::Int}; return true;
++            case 51: out = {1, 16, Raw::Unorm}; return true;
++            case 52: out = {1, 16, Raw::Snorm}; return true;
++            case 53: out = {1, 16, Raw::Float}; return true;
++            case 54: out = {3, 32, Raw::Float11}; return true;
++            case 55: out = {3, 32, Raw::Float9}; return true;
++            default: return false;
++        }
++    }
++
++    // One attribute, as the fixed vertex fetch would give it. `corner` is the number in the buffers of the corners, or null for an attribute of the patch.
++    bool patch_attribute(const AirArgMeta &arg, uint32_t tid, nir_def *corner, AirVal &out) {
++        out = AirVal{};
++        out.type_id = tid;
++        uint32_t on = 1;
++        if (arg.unused || (arg.fc_pred_global_val_id != UINT32_MAX && eval_static_global_u32(arg.fc_pred_global_val_id, on) && on == 0u)) {
++            out = make_zero_val(tid);
++            return true;
++        }
++        uint32_t location = arg.location_index;
++        if (arg.location_index_global_val_id != UINT32_MAX) (void)eval_static_global_u32(arg.location_index_global_val_id, location);
++        const std::string name = "attribute " + std::to_string(location) + " (" + arg.arg_name + ") of the patch function";
++        auto it = opts_.func_constants.find(tess::kAttributeConstant + location);
++        if (it == opts_.func_constants.end()) return fail(NM_AIR_ERR_INVALID_ARGUMENT, name + " is not in the pipeline's vertex descriptor");
++        tess::Attribute how;
++        std::memcpy(&how, it->second.data, sizeof(how));
++        VertexFormat f{};
++        uint32_t nc = 1, bs = 32;
++        bool fp = false;
++        if (!vertex_format(how.format, f) || !get_vec_info(tid, nc, bs, fp) || nc > 4u)
++            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + ": unsupported vertex format " + std::to_string(how.format));
++        for (const auto &other : entry_.inputs)
++            if ((other.kind == AirArgKind::Buffer || other.kind == AirArgKind::ArgumentBuffer) && !other.unused && other.location_index == how.buffer && other.address_space == 2u)
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " lies in buffer " + std::to_string(how.buffer) + ", which the function also reads as constants");
++
++        nir_def *index = nir_imm_int(&b_, 0);
++        switch (how.step) {
++            case tess::kConstant: break;
++            case tess::kPerInstance:
++                index = patch_.baseInstance;
++                if (how.rate) index = nir_iadd(&b_, index, nir_udiv_imm(&b_, nir_isub(&b_, patch_.instance, patch_.baseInstance), how.rate));
++                break;
++            case tess::kPerPatch: index = patch_.id; break;
++            case tess::kPerCorner:
++                if (corner) { index = corner; break; }
++                [[fallthrough]];
++            default: return fail(NM_AIR_ERR_INVALID_ARGUMENT, name + ": the vertex descriptor's step function " + std::to_string(how.step) + " does not fit it");
++        }
++        nir_def *at = nir_iadd_imm(&b_, nir_imul_imm(&b_, index, how.stride), how.offset);
++
++        AirArgMeta as_buffer{};
++        as_buffer.location_index = how.buffer;
++        as_buffer.access = NM_AIR_ACCESS_READ;
++        as_buffer.address_space = 1u;
++        record_binding(NM_AIR_BIND_BUFFER_DEVICE, as_buffer, how.buffer);
++        nir_def *buffer = opts_.bindless ? make_bindless_handle(stage_desc_set(), how.buffer) : nir_imm_int(&b_, how.buffer);
++        const bool packed = f.raw == Raw::Snorm10 || f.raw == Raw::Unorm10 || f.raw == Raw::Float11 || f.raw == Raw::Float9;
++        struct _nir_load_ssbo_indices idx{};
++        idx.access = ACCESS_NON_WRITEABLE;
++        idx.align_mul = f.bits / 8u;
++        nir_def *v = _nir_build_load_ssbo(&b_, packed ? 1u : f.count, f.bits, buffer, at, idx);
++
++        bool is_float = true, is_signed = false;
++        const double most = f.bits == 8 ? 255.0 : 65535.0, mostSigned = f.bits == 8 ? 127.0 : 32767.0;
++        switch (f.raw) {
++            case Raw::Uint: v = nir_u2u32(&b_, v); is_float = false; break;
++            case Raw::Int: v = nir_i2i32(&b_, v); is_float = false; is_signed = true; break;
++            case Raw::Unorm: case Raw::Bgra: v = nir_fdiv_imm(&b_, nir_u2f32(&b_, v), most); break;
++            case Raw::Snorm: v = nir_fmax(&b_, nir_fdiv_imm(&b_, nir_i2f32(&b_, v), mostSigned), nir_imm_float(&b_, -1.0f)); break;
++            case Raw::Float: v = f.bits == 16 ? nir_f2f32(&b_, v) : v; break;
++            case Raw::Snorm10: case Raw::Unorm10: {
++                nir_def *lane[4];
++                for (uint32_t i = 0; i < 4; ++i) {
++                    const uint32_t bits = i == 3 ? 2u : 10u;
++                    nir_def *from = nir_imm_int(&b_, static_cast<int>(10u * i)), *n = nir_imm_int(&b_, static_cast<int>(bits));
++                    lane[i] = f.raw == Raw::Unorm10 ? nir_fdiv_imm(&b_, nir_u2f32(&b_, nir_ubitfield_extract(&b_, v, from, n)), (1u << bits) - 1u)
++                                                    : nir_fmax(&b_, nir_fdiv_imm(&b_, nir_i2f32(&b_, nir_ibitfield_extract(&b_, v, from, n)), (1u << (bits - 1u)) - 1u), nir_imm_float(&b_, -1.0f));
++                }
++                v = nir_vec(&b_, lane, 4);
++                break;
++            }
++            case Raw::Float11: v = nir_format_unpack_11f11f10f(&b_, v); break;
++            case Raw::Float9: v = nir_format_unpack_r9g9b9e5(&b_, v); break;
++        }
++        nir_def *lane[4];
++        for (uint32_t i = 0; i < nc; ++i) {
++            const uint32_t from = f.raw == Raw::Bgra && i < 3u ? 2u - i : i;
++            lane[i] = i < f.count ? nir_channel(&b_, v, from) : is_float ? nir_imm_float(&b_, i == 3u ? 1.0f : 0.0f) : nir_imm_int(&b_, i == 3u ? 1 : 0);
++        }
++        v = nir_vec(&b_, lane, nc);
++        if (fp) {
++            if (!is_float) v = is_signed ? nir_i2f32(&b_, v) : nir_u2f32(&b_, v);
++            if (bs == 16u) v = nir_f2f16(&b_, v);
++        } else {
++            if (is_float) v = nir_f2i32(&b_, v), is_signed = true;
++            if (bs == 1u) v = nir_ine_imm(&b_, v, 0);
++            else if (bs != 32u) v = is_signed ? nir_i2iN(&b_, v, bs) : nir_u2uN(&b_, v, bs);
++        }
++        out.ssa = v;
++        return true;
++    }
++
++    // patch_control_point<T>::operator[]: AIR calls a function without a body that gives the members of T.
++    static bool is_corner_function(const std::string &name) {
++        static constexpr char kEnd[] = ".MTL_CONTROL_POINT_FN";
++        return name.size() >= sizeof(kEnd) - 1u && name.compare(name.size() - (sizeof(kEnd) - 1u), std::string::npos, kEnd) == 0;
++    }
++    bool load_corner(const std::vector<AirVal> &args, uint32_t tid, AirVal &out) {
++        const AirArgMeta *what = nullptr;
++        for (const auto &arg : entry_.inputs)
++            if (arg.kind == AirArgKind::PatchCorners) { what = &arg; break; }
++        if (!what || !patch_.id || args.empty() || !args[0].ssa || tid >= cur_mod_->types.size())
++            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "control points asked for outside a patch function");
++        nir_def *which = nir_iadd(&b_, nir_imul(&b_, patch_.id, patch_param(offsetof(tess::Params, corners), 1)), as_u32(args[0].ssa));
++        nir_def *wide = nir_test_mask(&b_, patch_param(offsetof(tess::Params, flags), 1), tess::kWideCorners);
++        nir_def *corner = index_from(offsetof(tess::Params, cornerIndices), which, wide, which);
++        const AirType &t = cur_mod_->types[tid];
++        const auto &members = what->corner_attributes;
++        if (t.kind != TypeKind::Struct) {
++            return members.size() == 1u ? patch_attribute(members[0], tid, corner, out)
++                                        : fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "control point whose members are not known");
++        }
++        if (t.fields.size() != members.size()) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "control point whose members are not known");
++        const std::vector<uint32_t> fields = t.fields;
++        out = AirVal{};
++        out.type_id = tid;
++        out.is_agg = true;
++        for (size_t i = 0; i < members.size(); ++i) {
++            AirVal v;
++            if (!patch_attribute(members[i], fields[i], corner, v)) return false;
++            out.agg.push_back(std::move(v));
++        }
++        return true;
++    }
+diff --git a/cpp/air-to-nir/src/tess_stages.inc b/cpp/air-to-nir/src/tess_stages.inc
+new file mode 100644
+index 0000000..abb4ba1
+--- /dev/null
++++ b/cpp/air-to-nir/src/tess_stages.inc
+@@ -0,0 +1,128 @@
++// SPDX-License-Identifier: MIT
++// tess_stages.inc - part of ir3_pipeline.cpp: the vertex and the hull shader before every [[patch]] function (see tessellation.h).
++//
++// The registers they share, the fields of the header and the layout of the factors: Mesa 26.2.0-devel (85fda3b), ir3_nir_lower_tess.c and
++// ir3_compiler_nir.c (MIT).
++
++#ifdef NM_AIR_HAS_MESA
++namespace nm::air {
++namespace {
++
++struct TessBuilder {
++    nir_builder b;
++    nir_def *param(size_t at, uint32_t words) {
++        struct _nir_load_ubo_indices idx{};
++        idx.align_mul = 16u;
++        idx.align_offset = static_cast<uint32_t>(at) % 16u;
++        idx.range = sizeof(tess::Params);
++        return _nir_build_load_ubo(&b, words, 32, nir_imm_int(&b, 0), nir_imm_int(&b, static_cast<int>(at)), idx);
++    }
++    nir_def *address(size_t at) { return nir_pack_64_2x32(&b, param(at, 2)); }
++    void store(nir_def *value, nir_def *va, uint32_t align) {
++        struct _nir_store_global_indices idx{};
++        idx.write_mask = (1u << value->num_components) - 1u;
++        idx.align_mul = align;
++        _nir_build_store_global(&b, value, va, idx);
++    }
++    nir_def *local_place(uint32_t from) { // of this patch in the memory that both shaders share: 16 bytes each
++        return nir_imul_imm(&b, nir_iand_imm(&b, nir_ushr_imm(&b, nir_load_tcs_header_ir3(&b), from), 63), sizeof(tess::Record));
++    }
++
++    void vertex() {
++        nir_def *base = nir_load_base_instance(&b);
++        nir_def *lanes[4] = {nir_load_vertex_id(&b), nir_load_instance_id(&b), base, nir_imm_int(&b, 0)};
++        nir_store_shared_ir3(&b, nir_vec(&b, lanes, 4), local_place(0));
++    }
++
++    void hull(bool quad) {
++        nir_def *record = nir_load_shared_ir3(&b, 4, 32, local_place(16));
++        nir_def *patch = nir_load_rel_patch_id_ir3(&b);
++        store(record, nir_iadd(&b, address(offsetof(tess::Params, records)), nir_u2u64(&b, nir_imul_imm(&b, patch, tess::kRecordBytes))), 16);
++
++        // Metal: the edges first, then the inside; halves. The first edge is that of u = 0 in both, as for the chip.
++        const uint32_t outer = quad ? 4u : 3u, inner = quad ? 2u : 1u, count = outer + inner;
++        nir_def *instance = nir_channel(&b, record, 1); // counted from 0, not from the draw's first
++        nir_def *from = nir_iadd(&b, address(offsetof(tess::Params, factors)),
++                                 nir_iadd(&b, nir_umul_2x32_64(&b, instance, param(offsetof(tess::Params, instanceStride), 1)),
++                                          nir_umul_2x32_64(&b, nir_channel(&b, record, 0), param(offsetof(tess::Params, patchStride), 1))));
++        nir_def *scale = param(offsetof(tess::Params, scale), 1), *most = param(offsetof(tess::Params, maxFactor), 1);
++        nir_def *whole = nir_test_mask(&b, param(offsetof(tess::Params, flags), 1), tess::kPowersOfTwo);
++        nir_def *f[6], *drawn = nir_imm_true(&b);
++        for (uint32_t i = 0; i < count; ++i) {
++            struct _nir_load_global_indices idx{};
++            idx.align_mul = 2u;
++            nir_def *half = _nir_build_load_global(&b, 1, 16, nir_iadd_imm(&b, from, 2 * i), idx), *v = nir_f2f32(&b, half);
++            // Greater than 0, up to infinity. Compared as whole numbers, so that nothing takes "not a number" for one of them.
++            if (i < outer) drawn = nir_iand(&b, drawn, nir_ult_imm(&b, nir_iadd_imm(&b, nir_u2u32(&b, half), -1), 0x7c00));
++            v = nir_fmin(&b, nir_fmax(&b, nir_fmul(&b, v, scale), nir_imm_float(&b, 1.0f)), most);
++            // Up to the next power of two: the exponent of v, plus one if anything is left below it.
++            nir_def *bits = nir_iand_imm(&b, nir_iadd_imm(&b, v, 0x007fffff), 0xff800000u);
++            f[i] = nir_bcsel(&b, whole, bits, v);
++        }
++        nir_def *words[8] = {patch};
++        for (uint32_t i = 0; i < count; ++i) words[i + 1] = nir_bcsel(&b, drawn, f[i], nir_imm_float(&b, 0.0f));
++        nir_def *to = nir_iadd(&b, address(offsetof(tess::Params, factorsOut)), nir_u2u64(&b, nir_imul_imm(&b, patch, 4u * tess::factor_words(quad))));
++        store(nir_vec(&b, words, 4), to, 4);
++        store(nir_vec(&b, words + 4, count + 1u - 4u), nir_iadd_imm(&b, to, 16), 4);
++    }
++};
++
++} // namespace
++
++std::string build_tess_stage(struct ir3_compiler *compiler, bool hull, bool quad, bool want_disasm, NmAirTessStage &out) {
++    TessBuilder t{};
++    t.b = nir_builder_init_simple_shader(hull ? MESA_SHADER_TESS_CTRL : MESA_SHADER_VERTEX, ir3_get_compiler_options(compiler), hull ? "patch hull" : "patch vertex");
++    nir_shader *nir = t.b.shader;
++    nir->info.internal = false;
++    if (hull) {
++        nir->info.num_ubos = 1;
++        nir->info.tess.tcs_vertices_out = 1;
++        nir->info.tess._primitive_mode = quad ? TESS_PRIMITIVE_QUADS : TESS_PRIMITIVE_TRIANGLES;
++        t.hull(quad);
++    } else {
++        t.vertex();
++    }
++    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++    if (hull) nir->info.num_ubos = 1;
++    std::string err;
++    if (!run_frontend_nir_passes(nir, err, 0u)) { ralloc_free(nir); return err; }
++    struct ir3_shader_nir_options nir_opts{};
++    ir3_finalize_nir(compiler, &nir_opts, nir);
++    struct ir3_shader_options opts{};
++    opts.api_wavesize = opts.real_wavesize = IR3_SINGLE_OR_DOUBLE;
++    if (!hull) { // the bases stand where the drawing commands write them
++        uint32_t dwords = draw_slots::kBasesRoomVec4 * 4u;
++        ir3_alloc_driver_params(&opts.const_allocs, &dwords, compiler, MESA_SHADER_VERTEX);
++    }
++    struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &opts);
++    if (!shader) { ralloc_free(nir); return "ir3_shader_from_nir returned null"; }
++    struct ir3_shader_key key{};
++    key.tessellation = quad ? IR3_TESS_QUADS : IR3_TESS_TRIANGLES;
++    struct ir3_shader_variant *v = ir3_shader_get_variant(shader, &key, false, want_disasm, nullptr, nullptr);
++    if (!v || !v->bin || v->info.size == 0u) err = "ir3_shader_get_variant failed";
++    else if (v->pvtmem_size != 0u || v->constant_data_size != 0u) err = "it needs private memory or constant data";
++    else if (!hull && ir3_const_state(v)->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4 != draw_slots::kBasesVec4) err = "the constants lie elsewhere";
++    else if (!(out.ir3_bytes = static_cast<uint8_t *>(std::malloc(v->info.size)))) err = "out of memory";
++    if (err.empty()) {
++        std::memcpy(out.ir3_bytes, v->bin, v->info.size);
++        out.ir3_byte_count = v->info.size;
++        out.constlen_vec4s = hull ? v->constlen : std::max<uint32_t>(v->constlen, draw_slots::kBasesVec4 + draw_slots::kBasesRoomVec4);
++        out.instrlen_blocks = v->instrlen;
++        out.full_regs = static_cast<uint32_t>(v->info.max_reg + 1);
++        out.half_regs = static_cast<uint32_t>(v->info.max_half_reg + 1);
++        out.branchstack = ir3_shader_branchstack_hw(v);
++        out.early_preamble = v->early_preamble ? 1u : 0u;
++        out.double_threadsize = v->info.double_threadsize ? 1u : 0u;
++        out.vertex_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_VERTEX_ID);
++        out.instance_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_INSTANCE_ID);
++        out.primitive_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_PRIMITIVE_ID);
++        out.rel_patch_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_REL_PATCH_ID_IR3);
++        out.header_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_TCS_HEADER_IR3);
++        if (want_disasm && v->disasm_info.disasm) out.disasm_utf8 = strdup(v->disasm_info.disasm);
++    }
++    ir3_shader_destroy(shader);
++    return err;
++}
++
++} // namespace nm::air
++#endif
+diff --git a/cpp/air-to-nir/src/tessellation.h b/cpp/air-to-nir/src/tessellation.h
+new file mode 100644
+index 0000000..d396cb9
+--- /dev/null
++++ b/cpp/air-to-nir/src/tessellation.h
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: MIT
++// tessellation.h - what the translator, the packet writer and the front end agree on for drawing patches (NATIVE_METAL_TESSELLATION=1).
++//
++// Metal gives the tessellation factors in a buffer and the program one function, which runs for every corner that the tessellator makes. The
++// Adreno 7xx wants a vertex and a hull shader before it. Both are ours (tess_stages.inc) and the same for every program: the chip draws patches
++// of one corner, the vertex shader hands on which patch of which instance it is, the hull shader fetches the factors. The program's function
++// runs as the domain shader and reads its vertex attributes itself, since the fixed vertex fetch only feeds the vertex shader.
++//
++// The way the stages work together: Mesa 26.2.0-devel (85fda3b), src/freedreno/ir3/ir3_nir_lower_tess.c and src/freedreno/vulkan (MIT).
++#pragma once
++#include <cstdint>
++
++namespace nm::tess {
++
++// Constant buffer 0 of the hull and the domain shader, written for each draw.
++struct Params {
++    uint64_t factors;        // the program's, in halves: MTLTriangleTessellationFactorsHalf or MTLQuadTessellationFactorsHalf
++    uint32_t instanceStride; // bytes to the factors of the next instance
++    float scale;
++    uint64_t patchIndices;   // 0: patches are taken in turn
++    uint64_t cornerIndices;  // 0: corners are taken in turn
++    uint64_t records;        // where the hull shader leaves a Record for each patch
++    uint64_t factorsOut;     // where the tessellator reads
++    float maxFactor;
++    uint32_t flags;
++    uint32_t corners;        // of a patch
++    uint32_t patchStride;    // bytes to the factors of the next patch; 0: the same for all
++};
++static_assert(sizeof(Params) == 64);
++constexpr uint32_t kPowersOfTwo = 1u, kWideCorners = 2u; // flags
++
++// From the hull to the domain shader, at 64 bytes times the number that the chip gives the patch (Mesa: other distances let stale data through).
++struct Record { uint32_t place, instance, baseInstance, spare; };
++constexpr uint32_t kRecordBytes = 64u;
++
++// Memory of the device for it. PC_TF_BUFFER_SIZE and PC_HS_BUFFER_SIZE are set to these sizes when a command buffer begins (ib_writer.cpp).
++constexpr uint32_t kFactorBytes = 0x2000u, kRecordsBytes = 0x20000u;
++constexpr uint32_t factor_words(bool quad) { return quad ? 7u : 5u; } // 1 + outer + inner
++constexpr uint32_t patches_at_once(bool quad) { return kFactorBytes / (4u * factor_words(quad)); } // fewer than there are records
++
++// How an attribute lies in the pipeline's vertex descriptor. It reaches the translator as the value of a function constant with this number plus
++// the attribute's, which no program can have (they end at 65535), so that everything that depends on the constants (the cache) depends on it too.
++constexpr uint32_t kAttributeConstant = 0x50000000u, kAttributes = 31u;
++struct Attribute {
++    uint32_t offset, stride, rate;
++    uint8_t buffer, format /* MTLVertexFormat */, step /* MTLVertexStepFunction */, spare;
++};
++static_assert(sizeof(Attribute) == 16);
++enum Step : uint8_t { kConstant = 0, kPerInstance = 2, kPerPatch = 3, kPerCorner = 4 };
++
++} // namespace nm::tess
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index be4ac77..3fb226b 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -584,6 +584,8 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type,
+ // Commands that a shader has put into an indirect command buffer (cpp/air-to-nir/src/draw_slots.h).
+ uint32_t draw_slots_dwords(uint32_t count, bool ranged); // at most
+ NmEmitStatus emit_draw_slots(IbWriter &writer, uint64_t slots_va, uint32_t count, uint64_t range_va, uint64_t header_va, bool sync);
++NmEmitStatus compile_patch_state(const NmPatchProgram &program, uint32_t *out, uint32_t room, uint32_t &count); // patches.inc
++NmEmitStatus compile_patch_draw(const NmPatchProgram &program, const NmPatchDraw &draw, uint32_t *out, uint32_t room, uint32_t &count);
+ NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
+                                            uint64_t indirect_va, uint32_t draw_count,
+                                            uint32_t stride, uint32_t vs_dp_dst_off = 0,
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+index 11161c7..78a974d 100644
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -159,6 +159,32 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+     uint32_t out_capacity_words,
+     uint32_t *out_word_count);
+ 
++/* Patches (patches.inc): the pipeline's further registers, to be put behind those above, and the packets of one draw, a multiple of 32 words. */
++typedef struct NmPatchStage {
++    uint64_t va;
++    uint32_t constlen, instrlen, full_regs, half_regs, branchstack, early_preamble;
++} NmPatchStage;
++typedef struct NmPatchProgram {
++    NmPatchStage vs, hs, ds;
++    uint64_t ds_pvtmem_va;
++    uint32_t ds_pvtmem_per_item, ds_pvtmem_total, ds_pvtmem_per_wave;
++    uint32_t vs_vertex_regid, vs_instance_regid, vs_primitive_regid, hs_patch_regid, hs_header_regid, ds_coord_regid, ds_patch_regid;
++    uint32_t out_count, out_reg[16], vpc_dst[8], stride, pos_loc, psize_loc, layer_loc, viewport_loc, clip_mask, clip_03_loc, clip_47_loc;
++    uint32_t quad, spacing /* 0 whole numbers, 1 fractional odd, 2 fractional even */, clockwise;
++} NmPatchProgram;
++typedef struct NmPatchDraw {
++    uint64_t state_va;           /* the pipeline's registers */
++    uint32_t state_words;
++    uint32_t ds_constants_index, ds_constants_bytes; /* constant data of the program's function */
++    uint32_t patch_start, patch_count, base_instance, instances;
++    uint64_t ds_constants_va;
++    uint64_t params_va;          /* tess::Params */
++    uint64_t factors_out;        /* the memory for factors, with the first draw of a pass; then 0 */
++    uint64_t indirect_va;        /* MTLDrawPatchIndirectArguments instead of the four numbers */
++} NmPatchDraw;
++NmEmitStatus nm_pm4_a740_patch_state(const NmPatchProgram *program, uint32_t *out_words, uint32_t room, uint32_t *out_count);
++NmEmitStatus nm_pm4_a740_patch_draw(const NmPatchProgram *program, const NmPatchDraw *draw, uint32_t *out_words, uint32_t room, uint32_t *out_count);
++
+ /* Diagnostic counters for pre-VSC GMEM framebuffer-fetch guard telemetry (`nm04a` -> `nm04b`). */
+ typedef struct NmPm4FbGuardStats {
+     uint64_t gmem_kept;
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 87346c8..54f1b1c 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -7211,6 +7211,16 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+     }
+ }
+ 
++NmEmitStatus nm_pm4_a740_patch_state(const NmPatchProgram *program, uint32_t *out_words, uint32_t room, uint32_t *out_count) {
++    if (!program || !out_words || !out_count) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    return nm::pm4::compile_patch_state(*program, out_words, room, *out_count);
++}
++
++NmEmitStatus nm_pm4_a740_patch_draw(const NmPatchProgram *program, const NmPatchDraw *draw, uint32_t *out_words, uint32_t room, uint32_t *out_count) {
++    if (!program || !draw || !out_words || !out_count) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    return nm::pm4::compile_patch_draw(*program, *draw, out_words, room, *out_count);
++}
++
+ void nm_pm4_a740_get_fb_guard_stats(NmPm4FbGuardStats *out_stats) {
+     if (!out_stats) return;
+     out_stats->gmem_kept = nm::pm4::g_fb_guard_gmem_kept.load(std::memory_order_relaxed);
+diff --git a/cpp/pm4-a740/src/patches.inc b/cpp/pm4-a740/src/patches.inc
+new file mode 100644
+index 0000000..c8c3b81
+--- /dev/null
++++ b/cpp/pm4-a740/src/patches.inc
+@@ -0,0 +1,152 @@
++// SPDX-License-Identifier: MIT
++// patches.inc - part of sysmem_3d.cpp: the registers and packets for drawing patches (NATIVE_METAL_TESSELLATION=1).
++//
++// How the stages work together is described in cpp/air-to-nir/src/tessellation.h. Registers, packets and their order: Mesa 26.2.0-devel
++// (85fda3b), src/freedreno/vulkan/tu_shader.cc (tu6_emit_xs, tu6_emit_vs/hs/ds), tu_pipeline.cc (tu6_emit_vpc, tu6_emit_patch_control_points)
++// and tu_cmd_buffer.cc (tu6_lazy_emit_tessfactor_addr, tu_draw_initiator) (MIT).
++
++namespace {
++
++struct PatchWords {
++    uint32_t *out, room, count = 0;
++    bool full = false;
++    void word(uint32_t v) {
++        if (count < room) out[count] = v;
++        else full = true;
++        ++count;
++    }
++    void packet(uint32_t opcode, std::initializer_list<uint32_t> body) {
++        word(draw_slots::packet(opcode, static_cast<uint32_t>(body.size())));
++        for (uint32_t v : body) word(v);
++    }
++    void regs(std::initializer_list<struct fd_reg_pair> list) {
++        for (const auto &r : list) reg(r.reg, static_cast<uint32_t>(r.value));
++    }
++    void reg(uint32_t at, uint32_t v) { word(draw_slots::regs(at, 1u)); word(v); }
++    template <typename R> void address(const R &r) { // 64 bits
++        word(draw_slots::regs(r.reg, 2u)); word(static_cast<uint32_t>(r.value)); word(static_cast<uint32_t>(static_cast<uint64_t>(r.value) >> 32));
++    }
++    void uniform_buffer(enum a6xx_state_block block, uint32_t index, uint64_t va, uint32_t bytes) {
++        const auto w0 = CP_LOAD_STATE6_0(.dst_off = index, .state_type = ST6_UBO, .state_src = SS6_DIRECT, .state_block = block, .num_unit = 1);
++        packet(CP_LOAD_STATE6_GEOM, {static_cast<uint32_t>(w0.value), 0u, 0u, A6XX_UBO_0_BASE_LO(static_cast<uint32_t>(va)),
++                                     A6XX_UBO_1_BASE_HI(static_cast<uint32_t>((va >> 32) & 0x1FFFFu)) | A6XX_UBO_1_SIZE((bytes + 15u) / 16u)});
++    }
++};
++
++uint32_t patch_constlen(uint32_t vec4s, uint32_t least) { return std::max(least, (vec4s + 3u) & ~3u); }
++
++bool patch_stage_ok(const NmPatchStage &s) {
++    return s.va != 0u && (s.va & 0x7Fu) == 0u && s.constlen <= 512u && s.full_regs <= 63u && s.half_regs <= 63u && s.branchstack <= 63u && s.instrlen != 0u;
++}
++
++// Behind the pipeline's ordinary registers (nm_pm4_a740_compile_pso_draw_state), of which it replaces those of the vertex shader.
++void patch_registers(PatchWords &w, const NmPatchProgram &p) {
++    const NmPatchStage &vs = p.vs, &hs = p.hs, &ds = p.ds;
++    w.regs({A6XX_SP_VS_CNTL_0(.threadmode = MULTI, .halfregfootprint = vs.half_regs, .fullregfootprint = vs.full_regs, .branchstack = vs.branchstack, .mergedregs = true,
++                              .earlypreamble = vs.early_preamble != 0u),
++            A6XX_SP_VS_INSTR_SIZE(.sp_vs_instr_size = vs.instrlen), A6XX_SP_VS_PROGRAM_COUNTER_OFFSET(.sp_vs_program_counter_offset = 0),
++            A6XX_SP_VS_PVT_MEM_PARAM(.dword = 0u), A6XX_SP_VS_PVT_MEM_SIZE(.dword = 0u), A6XX_SP_VS_PVT_MEM_STACK_OFFSET(.dword = 0u), SP_VS_VGS_CNTL(A7XX, .dword = 0u)});
++    w.address(pack_A6XX_SP_VS_BASE({.qword = vs.va}));
++    w.address(pack_A6XX_SP_VS_PVT_MEM_BASE({.qword = 0u}));
++
++    w.regs({A6XX_SP_HS_CNTL_0(.halfregfootprint = hs.half_regs, .fullregfootprint = hs.full_regs, .branchstack = hs.branchstack, .earlypreamble = hs.early_preamble != 0u),
++            A6XX_SP_HS_INSTR_SIZE(.sp_hs_instr_size = hs.instrlen), A6XX_SP_HS_PROGRAM_COUNTER_OFFSET(.sp_hs_program_counter_offset = 0),
++            A6XX_SP_HS_PVT_MEM_PARAM(.dword = 0u), A6XX_SP_HS_PVT_MEM_SIZE(.dword = 0u), A6XX_SP_HS_PVT_MEM_STACK_OFFSET(.dword = 0u), SP_HS_VGS_CNTL(A7XX, .dword = 0u)});
++    w.address(pack_A6XX_SP_HS_BASE({.qword = hs.va}));
++    w.address(pack_A6XX_SP_HS_PVT_MEM_BASE({.qword = 0u}));
++
++    w.regs({A6XX_SP_DS_CNTL_0(.halfregfootprint = ds.half_regs, .fullregfootprint = ds.full_regs, .branchstack = ds.branchstack, .earlypreamble = ds.early_preamble != 0u),
++            A6XX_SP_DS_INSTR_SIZE(.sp_ds_instr_size = ds.instrlen), A6XX_SP_DS_PROGRAM_COUNTER_OFFSET(.sp_ds_program_counter_offset = 0),
++            A6XX_SP_DS_PVT_MEM_PARAM(.memsizeperitem = p.ds_pvtmem_per_item), A6XX_SP_DS_PVT_MEM_SIZE(.totalpvtmemsize = p.ds_pvtmem_total, .perwavememlayout = p.ds_pvtmem_per_wave != 0u),
++            A6XX_SP_DS_PVT_MEM_STACK_OFFSET(.offset = p.ds_pvtmem_total), SP_DS_VGS_CNTL(A7XX, .dword = 0u)});
++    w.address(pack_A6XX_SP_DS_BASE({.qword = ds.va}));
++    w.address(pack_A6XX_SP_DS_PVT_MEM_BASE({.qword = p.ds_pvtmem_va}));
++
++    // What the domain shader hands to the rasteriser, as the pipeline's link gave it for the vertex shader. The chip hangs if that is nothing.
++    const uint32_t outputs = p.out_count ? p.out_count : 1u;
++    for (uint32_t i = 0; i < (outputs + 1u) / 2u; ++i) { const auto r = A6XX_SP_DS_OUTPUT_REG(i, .dword = p.out_count ? p.out_reg[i] : 0x100u); w.reg(r.reg, static_cast<uint32_t>(r.value)); }
++    for (uint32_t i = 0; i < (outputs + 3u) / 4u; ++i) { const auto r = A6XX_SP_DS_VPC_DEST_REG(i, .dword = p.out_count ? p.vpc_dst[i] : 0u); w.reg(r.reg, static_cast<uint32_t>(r.value)); }
++    const bool layer = p.layer_loc != 255u, view = p.viewport_loc != 255u;
++    w.regs({A6XX_SP_DS_OUTPUT_CNTL(.out = outputs),
++            VPC_DS_CNTL(A7XX, .stride_in_vpc = p.stride, .positionloc = p.pos_loc, .psizeloc = p.psize_loc, .extrapos = 0),
++            VPC_DS_CLIP_CULL_CNTL(A7XX, .clip_mask = p.clip_mask, .clip_dist_03_loc = p.clip_03_loc, .clip_dist_47_loc = p.clip_47_loc),
++            VPC_DS_CLIP_CULL_CNTL_V2(A7XX, .clip_mask = p.clip_mask, .clip_dist_03_loc = p.clip_03_loc, .clip_dist_47_loc = p.clip_47_loc),
++            GRAS_CL_DS_CLIP_CULL_DISTANCE(A7XX, .clip_mask = p.clip_mask, .cull_mask = 0u),
++            VPC_DS_SIV_CNTL(A7XX, .layerloc = p.layer_loc, .viewloc = p.viewport_loc, .shadingrateloc = 255),
++            VPC_DS_SIV_CNTL_V2(A7XX, .layerloc = p.layer_loc, .viewloc = p.viewport_loc, .shadingrateloc = 255),
++            GRAS_SU_DS_SIV_CNTL(A7XX, .writes_layer = layer, .writes_view = view),
++            PC_VS_CNTL(A7XX, .dword = 0u), PC_HS_CNTL(A7XX, .dword = 0u),
++            PC_DS_CNTL(A7XX, .stride_in_vpc = p.stride, .psize = p.psize_loc != 255u, .layer = layer, .view = view, .clip_mask = p.clip_mask)});
++
++    const auto vfd2 = A6XX_VFD_CNTL_2(.regid_hsrelpatchid = p.hs_patch_regid, .regid_invocationid = p.hs_header_regid);
++    const uint32_t x = p.ds_coord_regid, y = x == 0xFCu ? 0xFCu : x + 1u;
++    w.regs({A6XX_VFD_CNTL_1(.regid4vtx = p.vs_vertex_regid, .regid4inst = p.vs_instance_regid, .regid4primid = p.vs_primitive_regid, .regid4viewid = 0xFC), vfd2,
++            A6XX_VFD_CNTL_3(.regid_dsprimid = 0xFC, .regid_dsrelpatchid = p.ds_patch_regid, .regid_tessx = x, .regid_tessy = y), A6XX_VFD_CNTL_4(.regid_dsviewid = 0xFC)});
++
++    // One corner and one run of the hull shader for each patch. 16 bytes go from the vertex to the hull shader, so 64 patches of a wave take 1024: 4 units.
++    static_assert(sizeof(tess::Record) == 16u);
++    w.regs({PC_HS_PARAM_0(A7XX, 1u), PC_HS_PARAM_1(A7XX, 1u), A6XX_SP_HS_CNTL_1(.dword = 64u * sizeof(tess::Record) / 256u),
++            PC_DS_PARAM(A7XX, .spacing = p.spacing == 1u ? TESS_FRACTIONAL_ODD : p.spacing == 2u ? TESS_FRACTIONAL_EVEN : TESS_EQUAL,
++                        .output = p.clockwise ? TESS_CW_TRIS : TESS_CCW_TRIS)});
++}
++
++void patch_draw(PatchWords &w, const NmPatchProgram &p, const NmPatchDraw &d) {
++    namespace ds = draw_slots;
++    if (d.factors_out != 0u) { // the first of a pass. Something else may still read the memory that the register named before.
++        w.packet(CP_WAIT_FOR_IDLE, {});
++        w.address(__PC_TESS_BASE<A7XX>({.qword = d.factors_out}));
++        w.packet(CP_WAIT_FOR_IDLE, {}); // else the draw may come before it
++    }
++    w.regs({SP_UPDATE_CNTL(A7XX, .vs_state = true, .hs_state = true, .ds_state = true),
++            SP_VS_CONST_CONFIG(A7XX, .constlen = patch_constlen(p.vs.constlen, 8u), .enabled = true),
++            SP_HS_CONST_CONFIG(A7XX, .constlen = patch_constlen(p.hs.constlen, 4u), .enabled = true),
++            SP_DS_CONST_CONFIG(A7XX, .constlen = patch_constlen(p.ds.constlen, 4u), .enabled = true),
++            A6XX_SP_VS_CONFIG(.bindless_tex = true, .bindless_samp = true, .bindless_uav = true, .bindless_ubo = true, .enabled = true),
++            A6XX_SP_HS_CONFIG(.bindless_tex = true, .bindless_samp = true, .bindless_uav = true, .bindless_ubo = true, .enabled = true),
++            A6XX_SP_DS_CONFIG(.bindless_tex = true, .bindless_samp = true, .bindless_uav = true, .bindless_ubo = true, .enabled = true)});
++    if (d.indirect_va == 0u) w.packet(CP_LOAD_STATE6_GEOM, {ds::kLoadBasesWhat, 0u, 0u, 0u, d.patch_start, d.base_instance, 0u});
++    w.uniform_buffer(SB6_HS_SHADER, 0u, d.params_va, sizeof(tess::Params));
++    w.uniform_buffer(SB6_DS_SHADER, 0u, d.params_va, sizeof(tess::Params));
++    if (d.ds_constants_bytes != 0u) w.uniform_buffer(SB6_DS_SHADER, d.ds_constants_index, d.ds_constants_va, d.ds_constants_bytes);
++    w.packet(CP_SET_DRAW_STATE, {static_cast<uint32_t>(CP_SET_DRAW_STATE__0(0, .count = d.state_words, .dirty = true, .binning = true, .gmem = true, .sysmem = true, .group_id = 0u).value),
++                                 static_cast<uint32_t>(d.state_va), static_cast<uint32_t>(d.state_va >> 32)});
++    w.regs({PC_CNTL(A7XX, .primitive_restart = false), VPC_PC_CNTL(A7XX, .primitive_restart = false)});
++    const bool quad = p.quad != 0u;
++    w.packet(CP_SET_SUBDRAW_SIZE, {tess::patches_at_once(quad)});
++    static_assert(tess::patches_at_once(false) * tess::kRecordBytes <= tess::kRecordsBytes);
++    const uint32_t what = CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(static_cast<enum pc_di_primtype>(DI_PT_PATCHES0 + 1)) | CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
++                          CP_DRAW_INDX_OFFSET_0_VIS_CULL(USE_VISIBILITY) | CP_DRAW_INDX_OFFSET_0_PATCH_TYPE(quad ? TESS_QUADS : TESS_TRIANGLES) | CP_DRAW_INDX_OFFSET_0_TESS_ENABLE;
++    if (d.indirect_va == 0u) {
++        w.regs({A6XX_VFD_INDEX_OFFSET(.dword = d.patch_start), A6XX_VFD_INSTANCE_START_OFFSET(.dword = d.base_instance)});
++        w.packet(CP_DRAW_INDX_OFFSET, {what, d.instances, d.patch_count});
++    } else { // MTLDrawPatchIndirectArguments: patches, instances, first patch, first instance; as the packet wants them
++        w.packet(CP_WAIT_FOR_ME, {});
++        w.packet(CP_DRAW_INDIRECT_MULTI, {what, A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_NORMAL) | A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(ds::kBasesVec4), 1u,
++                                          static_cast<uint32_t>(d.indirect_va), static_cast<uint32_t>(d.indirect_va >> 32), 16u});
++    }
++    while (w.count % ds::kSlotWords != 0u) { // the front end calls it as so many slots of an indirect command buffer
++        const uint32_t left = ds::kSlotWords - w.count % ds::kSlotWords;
++        w.word(ds::skip(left - 1u));
++        for (uint32_t i = 1; i < left; ++i) w.word(0u);
++    }
++}
++
++} // namespace
++
++NmEmitStatus compile_patch_state(const NmPatchProgram &p, uint32_t *out, uint32_t room, uint32_t &count) {
++    if (!patch_stage_ok(p.vs) || !patch_stage_ok(p.hs) || !patch_stage_ok(p.ds) || p.out_count > 32u || p.stride > 128u || p.stride == 0u || p.clip_mask > 255u ||
++        patch_constlen(p.vs.constlen, 8u) + patch_constlen(p.hs.constlen, 4u) + patch_constlen(p.ds.constlen, 4u) > 512u) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    PatchWords w{out, room};
++    patch_registers(w, p);
++    count = w.count;
++    return w.full ? NM_EMIT_ERR_OUT_OF_CAPACITY : NM_EMIT_OK;
++}
++
++NmEmitStatus compile_patch_draw(const NmPatchProgram &p, const NmPatchDraw &d, uint32_t *out, uint32_t room, uint32_t &count) {
++    if (d.params_va == 0u || (d.params_va & 63u) != 0u || (d.state_va & 3u) != 0u || d.state_va == 0u || d.state_words == 0u || d.state_words > 0xFFFFu ||
++        (d.indirect_va & 3u) != 0u || (d.factors_out & 63u) != 0u || (d.ds_constants_bytes != 0u && (d.ds_constants_index == 0u || (d.ds_constants_va & 15u) != 0u))) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    PatchWords w{out, room};
++    patch_draw(w, p, d);
++    count = w.count;
++    return w.full ? NM_EMIT_ERR_OUT_OF_CAPACITY : NM_EMIT_OK;
++}
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 8146f37..8299906 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -5,6 +5,7 @@
+ // Uses Mesa 85fda3b36405 generated A7XX/A6XX pack builders exclusively — zero hand-rolled bitfields.
+ 
+ #include "../../air-to-nir/src/draw_slots.h"
++#include "../../air-to-nir/src/tessellation.h"
+ #include "pm4_a740/ib_writer.hpp"
+ #include "pm4_a740/ubwc_a740.h"
+ 
+@@ -4448,4 +4449,6 @@ NmEmitStatus emit_oq_epilogue(IbWriter &writer, uint64_t oq_scratch_va, uint64_t
+     return writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+ }
+ 
++#include "patches.inc"
++
+ } // namespace nm::pm4
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0d55ad9..df7e42c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -329,6 +329,7 @@ static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
+ 
+ #include "../../cpp/air-to-nir/src/draw_slots.h"
+ #include "../../cpp/air-to-nir/src/ray_table.h"
++#include "../../cpp/air-to-nir/src/tessellation.h"
+ #if !defined(NM_V2_NO_AIR_COMPILER) && __has_include("../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h")
+ #define NM_V2_HAS_AIR_COMPILER 1
+ #include "../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
+@@ -913,6 +914,15 @@ static inline BOOL nm_v2_per_sample(void) {
+     return sEnabled;
+ }
+ 
++// NATIVE_METAL_TESSELLATION=1: vertex functions with [[patch]] and drawing patches (Tessellation.inc), on the Adreno 750. Without it: refused.
++static inline BOOL nm_v2_tessellation(void) {
++    static const BOOL sEnabled = []() {
++        const char *e = getenv("NATIVE_METAL_TESSELLATION");
++        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++    }();
++    return sEnabled;
++}
++
+ // interpolate_at_center, _centroid, _offset and _sample always work; NATIVE_METAL_PULL_MODEL=1 also tells programs so (supportsPullModelInterpolation).
+ static inline BOOL nm_v2_pull_model(void) {
+     static const BOOL sEnabled = []() {
+@@ -2246,6 +2256,7 @@ @implementation NMV2ShadowSyncEntry
+ // ============================================================================
+ // Device Backing State (retained via associated object on dynamic _MTLDevice)
+ // ============================================================================
++@class NMV2PatchStages; // Tessellation.inc
+ @interface NMV2DeviceState : NSObject {
+ @public
+     NMV2Lock _lock;
+@@ -2402,6 +2413,7 @@ @interface NMV2DeviceState : NSObject {
+     // submissions referencing their gpuResourceID may still be executing.
+     std::deque<std::pair<uint64_t, uint32_t>> _tier2TexRetireQueue;
+     std::deque<std::pair<uint64_t, uint32_t>> _tier2SmpRetireQueue;
++    NMV2PatchStages *_patchStages[2];   // for triangles, quads; made when first needed (Tessellation.inc)
+     NMV2Lock _airCompilerLock; // NMV2_AIR_COMPILER_LOCK: held for whole cold compiles, never with `_lock`
+ #if NM_V2_HAS_AIR_COMPILER
+     NmAirCompiler *_airCompiler;
+@@ -8910,6 +8922,8 @@ @interface NMV2Function : NMV2Object <MTLFunction> {
+     BOOL _isStitched;
+     NMV2StitchGraphData *_stitchData;
+     MTLFunctionConstantValues *_constantValuesSnapshot;
++    NSData *_patchAttributes; // of a [[patch]] function in a pipeline: the vertex descriptor, as function constants (tessellation.h)
++    std::atomic<uint32_t> _patchKind;
+     NSDictionary<NSString *, MTLFunctionConstant *> *_functionConstantsDictionary;
+     NSSet<NSNumber *> *_declaredFunctionConstantIndices;
+     BOOL _hasFunctionConstantMetadata;
+@@ -9196,6 +9210,34 @@ - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLS
+     double before;        // the longest strip before they were made smaller, in ns; 0: they were not
+     double elsewhere;     // the longest strip when smaller ones did not help, in ns; 0: they did
+ };
++// Tessellation.inc
++@class NMV2RenderPipelineState;
++@interface NMV2PatchStages : NSObject {
++@public
++    NMV2TransientBO *_code[2];  // vertex, hull shader
++    NMV2TransientBO *_memory;   // factors, then records
++    NmPatchProgram _program;    // the parts of these two
++}
++@end
++@interface NMV2PatchPipeline : NSObject {
++@public
++    NMV2PatchStages *_stages;
++    NmPatchProgram _program;
++    struct { uint32_t quad, corners, maxFactor, scaled, indexType, step, clockwise, mode; } _settings;
++}
++@end
++@interface NMV2PatchEncoding : NSObject {
++@public
++    NMV2Buffer *_factors;
++    NSUInteger _offset, _stride;
++    float _scale;
++    BOOL _drawing;
++    NMV2TransientBO *_run; // memory for draws
++    uint32_t _used;        // slots of it
++    NmV2CommandBatch *_batch;
++    NMV2RenderPipelineState *_pipeline; // whose memory the batch knows
++}
++@end
+ @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
+ @public
+     __weak id<MTLDevice> _device;
+@@ -9263,6 +9305,7 @@ @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
+     BOOL _fsUsesBufferVaTable;
+     BOOL _vsTracesRays;
+     BOOL _fsTracesRays;
++    NMV2PatchPipeline *_patches; // nil unless it draws patches
+     NMV2RayStrips _rayStrips; // how large the strips are in which a pass with this pipeline is drawn (RayRender.inc)
+     BOOL _fsUsesDescSet1;
+     BOOL _hasBindingReflection;
+@@ -10345,6 +10388,7 @@ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+     NSUInteger _visibilityOffset;
+     MTLScissorRect _strip;                  // nothing is drawn outside of it; width 0: everywhere (RayRender.inc)
+     NSMutableArray<NMV2Buffer *> *_rayUsed; // function tables and structures named in useResource:
++    NMV2PatchEncoding *_patches;            // nil unless it draws patches (Tessellation.inc)
+ }
+ @property(copy, nullable) NSString *label;
+ - (BOOL)_flushPendingIndexedDraws;
+@@ -15840,6 +15884,8 @@ BOOL appendStitchedGraph(NMV2Function *fn, NSString *overrideSymbol, NSError **e
+ 
+ // Compile an NMV2Function from its raw AIR metallib bytes (or standalone stitched graph) + optional
+ // MTLFunctionConstantValues + optional MTLLinkedFunctions into real Adreno 740 IR3 + C ABI v3 reflection.
++static uint32_t nm_v2_patch_kind(NMV2Function *fn, uint32_t *corners); // Tessellation.inc
++static void nm_v2_patch_constants(NMV2Function *fn, std::vector<NmAirFuncConstValue> &constants, uint8_t hash[32]);
+ // P0-2: Synchronized on `fn` (lock order: always `fn` -> `st` / `st->_airCompilerLock`, never back to `fn`)
+ // with fast-path reuse so concurrent pipeline creations sharing one MTLFunction never race or double-free.
+ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -15902,6 +15948,15 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             CC_SHA256("", 0, localFcHash);
+         }
+ 
++        if (fn->_patchAttributes) {
++            nm_v2_patch_constants(fn, fcBuf, localFcHash);
++        } else if (nm_v2_tessellation() && allowDeferOnMissingLinked && nm_v2_patch_kind(fn, nullptr) != 0u) { // waits for the vertex descriptor
++            if (effectiveCV) fn->_constantValuesSnapshot = effectiveCV;
++            memcpy(fn->_fcHash, localFcHash, 32);
++            if (outDeferred) *outDeferred = YES;
++            return YES;
++        }
++
+         AirLinkedCompileBundle bundle;
+         if (hasStitch) {
+             NSString *entrySym =
+@@ -15950,6 +16005,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         if (nm_v2_indirect_commands() && (fn->_functionType == MTLFunctionTypeVertex || fn->_functionType == MTLFunctionTypeKernel)) {
+             req.flags |= NM_AIR_FLAG_DRAW_SLOTS;
+         }
++        if (fn->_patchAttributes) req.flags |= NM_AIR_FLAG_TESSELLATION;
+         if (nm_v2_ray_tracing_enabled()) {
+             req.flags |= NM_AIR_FLAG_RAY_TRACING;
+             if (nm_v2_ray_hardware_enabled(fn->_device)) req.flags |= NM_AIR_FLAG_RAY_HARDWARE;
+@@ -16863,8 +16919,16 @@ - (instancetype)init {
+ - (NSString *)name { return _specializedName ?: _name; }
+ - (MTLFunctionType)functionType { return _functionType; }
+ - (MTLFunctionOptions)options { return _options; }
+-- (MTLPatchType)patchType { return MTLPatchTypeNone; }
+-- (NSInteger)patchControlPointCount { return 0; }
++- (MTLPatchType)patchType {
++    const uint32_t kind = nm_v2_patch_kind(self, nullptr);
++    return kind == 1u ? MTLPatchTypeTriangle : kind == 2u ? MTLPatchTypeQuad : MTLPatchTypeNone;
++}
++- (NSInteger)patchControlPointCount {
++    if (!nm_v2_tessellation()) return 0;
++    uint32_t corners = 0u;
++    (void)nm_v2_patch_kind(self, &corners);
++    return corners != 0u ? (NSInteger)corners : -1;
++}
+ - (NSArray<MTLAttribute *> *)stageInputAttributes { return @[]; }
+ - (NSArray<MTLVertexAttribute *> *)vertexAttributes { return @[]; }
+ - (NSData *)_pluginReturnDataLocked {
+@@ -28147,6 +28211,10 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+                    message:@"draw issued without valid compiled render pipeline state"];
+         return NO;
+     }
++    if (__builtin_expect(_pipeline->_patches != nil, 0) && !(_patches && _patches->_drawing)) {
++        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"a pipeline with a [[patch]] function only draws patches"];
++        return NO;
++    }
+ 
+     NmV2DrawBundle bnd{};
+     NmV2RenderPipelineDesc pipeDesc{};
+@@ -29660,6 +29728,10 @@ - (void)endEncoding {
+ }
+ 
+ - (void)_resetSubEncoderState {
++    if (_patches) {
++        _patches->_factors = nil;
++        _patches->_scale = 1.0f;
++    }
+     if (_ended) return;
+     if (_pendingIndexedDrawCount > 0u) {
+         (void)[self _flushPendingIndexedDraws];
+@@ -29735,62 +29807,9 @@ - (void)dealloc {
+         _slots = nullptr;
+     }
+ }
+-// Tessellation, tile shaders and depth-bounds testing are not supported (supportsTessellation,
+-// supportsTileShaders and supportsDepthBoundsTesting are NO). State setters are ignored; draws and
++// Tile shaders and depth-bounds testing are not supported (supportsTileShaders and supportsDepthBoundsTesting are NO). State setters are ignored; draws and
+ // dispatches that need them fail the command buffer instead of drawing something else.
+ - (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound { (void)minBound; (void)maxBound; }
+-- (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer
+-                             offset:(NSUInteger)offset
+-                     instanceStride:(NSUInteger)instanceStride {
+-    (void)buffer; (void)offset; (void)instanceStride;
+-}
+-- (void)setTessellationFactorScale:(float)scale { (void)scale; }
+-- (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
+-            patchStart:(NSUInteger)patchStart
+-            patchCount:(NSUInteger)patchCount
+-      patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+-patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+-         instanceCount:(NSUInteger)instanceCount
+-          baseInstance:(NSUInteger)baseInstance {
+-    (void)numberOfPatchControlPoints; (void)patchStart; (void)patchCount; (void)patchIndexBuffer;
+-    (void)patchIndexBufferOffset; (void)instanceCount; (void)baseInstance;
+-    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawPatches) is unsupported"];
+-}
+-- (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
+-      patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+-patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+-        indirectBuffer:(id<MTLBuffer>)indirectBuffer
+-  indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+-    (void)numberOfPatchControlPoints; (void)patchIndexBuffer; (void)patchIndexBufferOffset;
+-    (void)indirectBuffer; (void)indirectBufferOffset;
+-    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawPatches) is unsupported"];
+-}
+-- (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
+-                   patchStart:(NSUInteger)patchStart
+-                   patchCount:(NSUInteger)patchCount
+-             patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+-       patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+-      controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer
+-controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+-                instanceCount:(NSUInteger)instanceCount
+-                 baseInstance:(NSUInteger)baseInstance {
+-    (void)numberOfPatchControlPoints; (void)patchStart; (void)patchCount; (void)patchIndexBuffer;
+-    (void)patchIndexBufferOffset; (void)controlPointIndexBuffer; (void)controlPointIndexBufferOffset;
+-    (void)instanceCount; (void)baseInstance;
+-    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawIndexedPatches) is unsupported"];
+-}
+-- (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
+-             patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+-       patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+-      controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer
+-controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+-               indirectBuffer:(id<MTLBuffer>)indirectBuffer
+-         indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+-    (void)numberOfPatchControlPoints; (void)patchIndexBuffer; (void)patchIndexBufferOffset;
+-    (void)controlPointIndexBuffer; (void)controlPointIndexBufferOffset; (void)indirectBuffer;
+-    (void)indirectBufferOffset;
+-    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawIndexedPatches) is unsupported"];
+-}
+ - (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+     (void)bytes; (void)length; (void)index;
+ }
+@@ -30618,7 +30637,7 @@ - (NSUInteger)maxConstantBufferArguments { return kNMV2MaxComputeBufferSlots; }
+ - (NSUInteger)maxFunctionConstantIndices { return 65536; }
+ - (NSUInteger)maxVertexAmplificationCount { return 1; }
+ - (NSUInteger)maxVertexAmplificationFactor { return 1; }
+-- (NSUInteger)maxTessellationFactor { return 0; }
++- (NSUInteger)maxTessellationFactor { return nm_v2_tessellation() ? 64 : 0; }
+ - (NSUInteger)maxCustomSamplePositions { return 0; }
+ - (float)maxLineWidth { return 1.0f; }
+ - (float)maxPointSize { return 511.0f; }
+@@ -34714,6 +34733,8 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+ }
+ 
+ #if NM_V2_HAS_AIR_COMPILER
++static NMV2PatchPipeline *nm_v2_patch_pipeline(NMV2DeviceState *st, id<MTLDevice> device, MTLRenderPipelineDescriptor *d, NMV2Function *__strong *function, NSError **error); // Tessellation.inc
++static BOOL nm_v2_patch_registers(NMV2RenderPipelineState *pso, NMV2PatchPipeline *p, NMV2Function *vs, uint32_t *words, uint32_t *count, uint32_t room);
+ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
+     NMV2Function *fn = [[NMV2Function alloc] init];
+     fn->_device = src->_device;
+@@ -34727,6 +34748,7 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+     fn->_isStitched = src->_isStitched;
+     fn->_stitchData = src->_stitchData;
+     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
++    fn->_patchAttributes = src->_patchAttributes;
+     fn->_usesBufferVaTable = src->_usesBufferVaTable;
+     fn->_tracesRays = src->_tracesRays;
+     memcpy(fn->_levelWriteTex, src->_levelWriteTex, sizeof(fn->_levelWriteTex));
+@@ -35205,6 +35227,13 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+         fsFn = (NMV2Function *)descriptor.fragmentFunction;
+     }
+ 
++    NMV2PatchPipeline *patches = nil;
++    if (nm_v2_tessellation()) {
++        NMV2Function *const given = vsFn;
++        patches = nm_v2_patch_pipeline(st, (id<MTLDevice>)self, descriptor, &vsFn, error);
++        if (!patches && nm_v2_patch_kind(given, nullptr) != 0u) return nil;
++    }
++
+     std::vector<uint8_t> linkedHashes;
+     uint32_t vsMissingLinked = 0, fsMissingLinked = 0;
+     NSArray *vsPreloaded = descriptor.vertexPreloadedLibraries;
+@@ -35301,7 +35330,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+     NmV2VertexAttrDesc parsedAttrs[kNMV2MaxVertexAttrs]{};
+     uint32_t attrCount = 0;
+ 
+-    MTLVertexDescriptor *vdesc = descriptor.vertexDescriptor;
++    MTLVertexDescriptor *vdesc = patches ? nil : descriptor.vertexDescriptor; // [[patch]] functions fetch attributes themselves
+     if (vdesc) {
+         int32_t slotToBinding[kNMV2MaxComputeBufferSlots];
+         for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) slotToBinding[i] = -1;
+@@ -35592,6 +35621,7 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+         if (fsImmLen > 0u && fsFn->_immWordsData.bytes) {
+             CC_SHA256_Update(&ctx, fsFn->_immWordsData.bytes, (CC_LONG)fsImmLen);
+         }
++        if (patches) CC_SHA256_Update(&ctx, &patches->_settings, (CC_LONG)sizeof(patches->_settings));
+         CC_SHA256_Final(specHash, &ctx);
+     }
+     uint16_t attFmts[10]{};
+@@ -36033,17 +36063,18 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+         const char *env = getenv("NM_DISABLE_SDS");
+         sDisableSds = (env != nullptr && env[0] == '1');
+     });
+-    if (!sDisableSds) {
+-        uint32_t sdsWords[512];
++    if (!sDisableSds || patches) {
++        uint32_t sdsWords[640];
+         uint32_t sdsWritten = 0u;
+         if (nm_v2_compile_pso_draw_state(
+                 st->_dev, &pso->_descTemplate,
+                 pso->_hasMrtExt ? &pso->_mrtExt : nullptr,
+                 pso->_hasLinkageExt ? &pso->_linkageExt : nullptr,
+                 pso->_hasExt2 ? &pso->_ext2 : nullptr,
+-                sdsWords, (uint32_t)(sizeof(sdsWords) / sizeof(sdsWords[0])),
++                sdsWords, 512u,
+                 &sdsWritten) == NM_V2_OK &&
+-            sdsWritten > 0u) {
++            sdsWritten > 0u &&
++            (!patches || nm_v2_patch_registers(pso, patches, vsFn, sdsWords, &sdsWritten, (uint32_t)std::size(sdsWords)))) {
+             NMV2StateSegmentSlab *sdsSlab = nil;
+             uint64_t sdsVa = 0ULL;
+             if ([st _uploadPsoDrawStateWords:sdsWords count:sdsWritten outSlab:&sdsSlab outVa:&sdsVa] &&
+@@ -36052,9 +36083,14 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+                 pso->_sdsVa = sdsVa;
+                 pso->_sdsDwords = sdsWritten;
+                 pso->_sdsEpoch = sdsSlab->_epoch;
++                pso->_patches = patches;
+             }
+         }
+     }
++    if (patches && !pso->_patches) {
++        if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"the registers of a pipeline for patches could not be prepared");
++        return nil;
++    }
+     __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
+     NMV2_LOCK(st) {
+         if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
+@@ -36356,8 +36392,8 @@ - (NSUInteger)singleFPConfig { return 0; }
+ - (NSUInteger)halfFPConfig { return 0; }
+ - (NSUInteger)doubleFPConfig { return 0; }
+ - (void)setMetalAssertionsEnabled:(BOOL)enabled { (void)enabled; }
+-- (BOOL)supportsTessellation { return NO; }
+-- (BOOL)supportsIndirectTessellation { return NO; }
++- (BOOL)supportsTessellation { return nm_v2_tessellation(); }
++- (BOOL)supportsIndirectTessellation { return nm_v2_tessellation(); }
+ - (BOOL)supportsIndirectStageInRegion { return NO; }
+ - (BOOL)supportsGFXIndirectCommandBuffers { return nm_v2_indirect_commands(); }
+ - (BOOL)supportsCMPIndirectCommandBuffers { return nm_v2_indirect_commands(); }
+@@ -36604,6 +36640,7 @@ static void nm_v2_register_spi_protocols(void) {
+ 
+ #include "IndirectCommands.inc"
+ #include "RayTracing.inc"
++#include "Tessellation.inc"
+ 
+ static Class nm_v2_metal_device_class(void) {
+     static Class deviceCls = Nil;
+diff --git a/objc/NativeAdrenoMetalV2/Tessellation.inc b/objc/NativeAdrenoMetalV2/Tessellation.inc
+new file mode 100644
+index 0000000..80256f7
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/Tessellation.inc
+@@ -0,0 +1,363 @@
++// SPDX-License-Identifier: MIT
++// Tessellation.inc - part of NativeAdrenoMetalV2.mm: drawing patches. Only with NATIVE_METAL_TESSELLATION=1, on the Adreno 750.
++//
++// How it works: cpp/air-to-nir/src/tessellation.h; the packets: cpp/pm4-a740/src/patches.inc. A [[patch]] function is translated when a pipeline
++// is made of it, since it fetches its vertex attributes itself and so needs the vertex descriptor. The registers of such a pipeline are the ones
++// of an ordinary pipeline plus those of the three stages. A draw is written into memory as a run of slots, like the commands of an indirect
++// command buffer (nm_v2_batch_draw_slots), so the pass goes straight into memory, without tiles.
++// Not here: patches in indirect command buffers, strides given with the buffer (MTLBufferLayoutStrideDynamic).
++
++static uint32_t nm_v2_patch_kind(NMV2Function *fn, uint32_t *corners) { // 0 none, 1 triangles, 2 quads, 3 others
++    if (corners) *corners = 0u;
++    if (!nm_v2_tessellation() || !fn || fn->_functionType != MTLFunctionTypeVertex || fn->_metallibData.length == 0 || fn->_name.length == 0) return 0u;
++    uint32_t known = fn->_patchKind.load(std::memory_order_relaxed); // 1 + kind + 4 * corners; 0: not looked up yet
++    if (known == 0u) {
++        uint32_t kind = 0u, count = 0u;
++        if (nm_air_metallib_patch((const uint8_t *)fn->_metallibData.bytes, fn->_metallibData.length, fn->_name.UTF8String, &kind, &count) != NM_AIR_OK) kind = count = 0u;
++        known = 1u + std::min(kind, 3u) + 4u * std::min(count, 0xFFFFu);
++        fn->_patchKind.store(known, std::memory_order_relaxed);
++    }
++    if (corners) *corners = (known - 1u) >> 2;
++    return (known - 1u) & 3u;
++}
++static void nm_v2_patch_constants(NMV2Function *fn, std::vector<NmAirFuncConstValue> &constants, uint8_t hash[32]) {
++    const NmAirFuncConstValue *first = (const NmAirFuncConstValue *)fn->_patchAttributes.bytes;
++    constants.insert(constants.end(), first, first + fn->_patchAttributes.length / sizeof(NmAirFuncConstValue));
++    CC_SHA256_CTX ctx;
++    CC_SHA256_Init(&ctx);
++    CC_SHA256_Update(&ctx, hash, 32);
++    CC_SHA256_Update(&ctx, fn->_patchAttributes.bytes, (CC_LONG)fn->_patchAttributes.length);
++    CC_SHA256_Final(hash, &ctx);
++}
++
++// The two stages before the program's function, for triangles or quads; the same for all programs. Kept by the device.
++@implementation NMV2PatchStages
++@end
++static NMV2PatchStages *nm_v2_patch_stages(NMV2DeviceState *st, id<MTLDevice> device, BOOL quad, NSError **error) {
++    NMV2_LOCK(st) {
++        if (st->_patchStages[quad]) return st->_patchStages[quad];
++    }
++    NMV2PatchStages *made = [[NMV2PatchStages alloc] init];
++    for (int hull = 0; hull < 2; ++hull) {
++        NmAirTessStage s{};
++        NmAirStatus rc = NM_AIR_ERR_BACKEND_UNAVAILABLE;
++        BOOL arm = NO;
++        NMV2_AIR_COMPILER_LOCK(st) {
++            if (!st->_airCompiler) (void)nm_air_compiler_create(st->_devInfo.chip_id, &st->_airCompiler);
++            if (st->_airCompiler) rc = nm_air_tess_stage(st->_airCompiler, hull, quad ? 1 : 0, 0, &s);
++            st->_airCompilerLastUseNs = nm_v2_uptime_ns();
++            if (st->_airCompiler && !st->_airCompilerTeardownPending) st->_airCompilerTeardownPending = arm = YES;
++        }
++        if (arm) [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
++        // The chip may fetch instructions a little beyond the end: 256 bytes, as for the others.
++        NMV2TransientBO *code = rc == NM_AIR_OK && s.ir3_bytes ? nm_v2_alloc_transient_bo_ex(device, NM_RES_SHADER_BINARY, s.ir3_bytes, s.ir3_byte_count, s.ir3_byte_count + 256u, NO) : nil;
++        free(s.ir3_bytes);
++        if (!code || code->_res.token_id == 0) {
++            if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, [NSString stringWithFormat:@"the driver's own stages for patches could not be made (%d)", (int)rc]);
++            return nil;
++        }
++        made->_code[hull] = code;
++        NmPatchStage &to = hull ? made->_program.hs : made->_program.vs;
++        to = NmPatchStage{code->_res.gpu_va, s.constlen_vec4s, s.instrlen_blocks, s.full_regs, s.half_regs, s.branchstack, s.early_preamble};
++        if (hull) {
++            made->_program.hs_patch_regid = s.rel_patch_id_regid;
++            made->_program.hs_header_regid = s.header_regid;
++        } else {
++            made->_program.vs_vertex_regid = s.vertex_id_regid;
++            made->_program.vs_instance_regid = s.instance_id_regid;
++            made->_program.vs_primitive_regid = s.primitive_id_regid;
++        }
++    }
++    made->_program.quad = quad ? 1u : 0u;
++    // Where the hull shader leaves its records and the factors; the size is fixed and one is enough: draws use it in turn.
++    made->_memory = nm_v2_alloc_transient_bo_ex(device, NM_RES_BUFFER, nullptr, 0, nm::tess::kFactorBytes + nm::tess::kRecordsBytes, NO);
++    if (!made->_memory || made->_memory->_res.token_id == 0 || (made->_memory->_res.gpu_va & 63u) != 0u) {
++        if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"no memory for tessellation");
++        return nil;
++    }
++    NMV2_LOCK(st) {
++        // Only one memory for both kinds, so that a pass names it once.
++        if (NMV2PatchStages *other = st->_patchStages[!quad]) made->_memory = other->_memory;
++        if (!st->_patchStages[quad]) st->_patchStages[quad] = made;
++        made = st->_patchStages[quad];
++    }
++    return made;
++}
++
++@implementation NMV2PatchPipeline
++@end
++
++// Called first when a pipeline is made. For a [[patch]] function: replaces it by one that knows the pipeline's vertex descriptor and gives the
++// rest of what such a pipeline needs. Otherwise, or with an error: nil.
++static NMV2PatchPipeline *nm_v2_patch_pipeline(NMV2DeviceState *st, id<MTLDevice> device, MTLRenderPipelineDescriptor *d, NMV2Function *__strong *function, NSError **error) {
++    uint32_t corners = 0u;
++    const uint32_t kind = nm_v2_patch_kind(*function, &corners);
++    if (kind == 0u) return nil;
++    NSString *problem = nil;
++    const MTLTessellationPartitionMode mode = d.tessellationPartitionMode;
++    if (st->_devInfo.chip_id != NM_ADRENO750_CHIP_ID) problem = @"patches: only on the Adreno 750";
++    else if (kind > 2u) problem = @"a [[patch]] function of neither triangles nor quads";
++    else if (d.maxTessellationFactor < 1 || d.maxTessellationFactor > 64) problem = @"maxTessellationFactor must be 1 to 64";
++    else if (d.tessellationFactorFormat != MTLTessellationFactorFormatHalf) problem = @"unknown tessellationFactorFormat";
++    else if (mode > MTLTessellationPartitionModeFractionalEven || d.tessellationFactorStepFunction > MTLTessellationFactorStepFunctionPerPatchAndPerInstance ||
++             d.tessellationControlPointIndexType > MTLTessellationControlPointIndexTypeUInt32) problem = @"unknown tessellation setting";
++    std::vector<NmAirFuncConstValue> attributes;
++    MTLVertexDescriptor *shape = d.vertexDescriptor;
++    for (uint32_t i = 0; shape && !problem && i < nm::tess::kAttributes; ++i) {
++        MTLVertexAttributeDescriptor *a = shape.attributes[i];
++        if (!a || a.format == MTLVertexFormatInvalid) continue;
++        MTLVertexBufferLayoutDescriptor *l = a.bufferIndex < 31 ? shape.layouts[a.bufferIndex] : nil;
++        if (!l) problem = [NSString stringWithFormat:@"attribute %u: no layout for its buffer", i];
++        else if (l.stride == kNMV2BufferLayoutStrideDynamic) problem = @"patches with MTLBufferLayoutStrideDynamic: not supported";
++        else if (a.format > 255 || l.stride > UINT32_MAX || a.offset > UINT32_MAX || l.stepRate > UINT32_MAX || l.stepFunction > 255) problem = [NSString stringWithFormat:@"attribute %u: unknown format or layout", i];
++        else {
++            const nm::tess::Attribute how{(uint32_t)a.offset, (uint32_t)l.stride, (uint32_t)l.stepRate, (uint8_t)a.bufferIndex, (uint8_t)a.format, (uint8_t)l.stepFunction, 0u};
++            NmAirFuncConstValue v{};
++            v.index = nm::tess::kAttributeConstant + i;
++            v.size = sizeof(how);
++            memcpy(v.data, &how, sizeof(how));
++            attributes.push_back(v);
++        }
++    }
++    if (problem) {
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, problem);
++        return nil;
++    }
++    NMV2PatchPipeline *p = [[NMV2PatchPipeline alloc] init];
++    p->_stages = nm_v2_patch_stages(st, device, kind == 2u, error);
++    if (!p->_stages) return nil;
++    p->_settings.quad = kind == 2u;
++    p->_settings.corners = corners;
++    p->_settings.maxFactor = (uint32_t)d.maxTessellationFactor;
++    p->_settings.scaled = d.isTessellationFactorScaleEnabled ? 1u : 0u;
++    p->_settings.indexType = (uint32_t)d.tessellationControlPointIndexType;
++    p->_settings.step = (uint32_t)d.tessellationFactorStepFunction;
++    p->_settings.clockwise = d.tessellationOutputWindingOrder == MTLWindingClockwise;
++    p->_settings.mode = (uint32_t)mode;
++    NMV2Function *own = nm_v2_clone_function_for_compile(*function);
++    own->_patchAttributes = [NSData dataWithBytes:attributes.data() length:attributes.size() * sizeof(attributes[0])];
++    *function = own;
++    return p;
++}
++
++// The registers behind the ordinary ones, once everything else of the pipeline is known.
++static BOOL nm_v2_patch_registers(NMV2RenderPipelineState *pso, NMV2PatchPipeline *p, NMV2Function *vs, uint32_t *words, uint32_t *count, uint32_t room) {
++    const NmV2RenderPipelineDesc &t = pso->_descTemplate;
++    const NmV2RenderPipelineLinkageExt &link = pso->_linkageExt;
++    const NmV2RenderPipelineExt2 &e = pso->_ext2;
++    NmPatchProgram &g = p->_program;
++    g = p->_stages->_program;
++    g.ds = NmPatchStage{pso->_vsRes.gpu_va, t.vs_constlen_vec4s, t.vs_instrlen, t.vs_full_regs, t.vs_half_regs, t.vs_branchstack, t.vs_flags & 1u};
++    g.ds_pvtmem_va = e.vs_pvtmem_va;
++    g.ds_pvtmem_per_item = e.vs_pvtmem_size_per_item;
++    g.ds_pvtmem_total = e.vs_pvtmem_total_size;
++    g.ds_pvtmem_per_wave = (e.ext2_flags & NM_V2_RP_EXT2_VS_PVT_PER_WAVE) != 0u;
++    g.ds_coord_regid = vs->_vfdVertexRegid;
++    g.ds_patch_regid = vs->_vfdInstanceRegid;
++    g.out_count = t.vs_out_count;
++    static_assert(sizeof(g.out_reg) == sizeof(link.vs_out_reg) && sizeof(g.vpc_dst) == sizeof(link.vs_vpc_dst));
++    memcpy(g.out_reg, link.vs_out_reg, sizeof(g.out_reg));
++    memcpy(g.vpc_dst, link.vs_vpc_dst, sizeof(g.vpc_dst));
++    g.stride = t.vpc_stride;
++    g.pos_loc = t.pos_loc;
++    g.psize_loc = t.psize_loc;
++    g.layer_loc = link.layer_loc;
++    g.viewport_loc = link.viewport_loc;
++    g.clip_mask = e.clip_mask;
++    g.clip_03_loc = e.clip_dist_03_loc;
++    g.clip_47_loc = e.clip_dist_47_loc;
++    g.spacing = p->_settings.mode == MTLTessellationPartitionModeFractionalOdd ? 1u : p->_settings.mode == MTLTessellationPartitionModeFractionalEven ? 2u : 0u;
++    g.clockwise = p->_settings.clockwise;
++    uint32_t more = 0u;
++    if (*count >= room || nm_pm4_a740_patch_state(&g, words + *count, room - *count, &more) != NM_EMIT_OK) return NO;
++    *count += more;
++    return YES;
++}
++
++@implementation NMV2PatchEncoding // what an encoder remembers for patches
++@end
++
++struct NMV2PatchDraw {
++    NSUInteger corners, start, count, instances, base, patchIndexAt, cornerIndexAt, argumentsAt;
++    id<MTLBuffer> patchIndices, cornerIndices, arguments;
++    BOOL indexed;
++};
++@interface NMV2RenderCommandEncoder (TessellationPrivate)
++- (void)_drawPatches:(const NMV2PatchDraw &)d;
++@end
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wobjc-protocol-method-implementation"
++@implementation NMV2RenderCommandEncoder (Tessellation)
++- (NMV2PatchEncoding *)_patchEncoding {
++    if (!_patches) {
++        _patches = [[NMV2PatchEncoding alloc] init];
++        _patches->_scale = 1.0f;
++    }
++    return _patches;
++}
++- (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset instanceStride:(NSUInteger)instanceStride {
++    if (!nm_v2_tessellation() || _ended) return;
++    NMV2PatchEncoding *e = [self _patchEncoding];
++    e->_factors = nm_v2_as_buffer(buffer);
++    e->_offset = offset;
++    e->_stride = instanceStride;
++}
++- (void)setTessellationFactorScale:(float)scale {
++    if (nm_v2_tessellation() && !_ended) [self _patchEncoding]->_scale = scale;
++}
++- (void)_drawPatches:(const NMV2PatchDraw &)d {
++    if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch || (!d.arguments && (d.count == 0 || d.instances == 0))) return;
++    if (!nm_v2_tessellation()) return [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawing patches) is unsupported"];
++    NMV2PatchPipeline *p = _pipeline ? _pipeline->_patches : nil;
++    NMV2PatchEncoding *e = [self _patchEncoding];
++    NMV2Buffer *patchIndices = d.patchIndices ? nm_v2_as_buffer(d.patchIndices) : nil, *cornerIndices = d.cornerIndices ? nm_v2_as_buffer(d.cornerIndices) : nil,
++               *arguments = d.arguments ? nm_v2_as_buffer(d.arguments) : nil, *factors = e->_factors;
++    const auto holds = [](NMV2Buffer *b, NSUInteger offset, uint64_t bytes) { return offset <= b->_length && bytes <= b->_length - offset; };
++    NSString *problem = nil;
++    if (!p) problem = @"patches need a pipeline with a [[patch]] function";
++    else if (!factors || factors->_res.token_id == 0) problem = @"patches need setTessellationFactorBuffer:";
++    else if ((e->_offset & 3u) != 0 || (e->_stride & 1u) != 0 || e->_stride > UINT32_MAX) problem = @"tessellation factors: offset or stride not aligned";
++    else if (d.corners > 32 || (p->_settings.corners != 0u && d.corners != p->_settings.corners)) problem = @"another number of control points than the [[patch]] function has";
++    else if ((d.patchIndices && !patchIndices) || (d.cornerIndices && !cornerIndices) || (d.arguments && !arguments)) problem = @"a buffer that is not of this driver";
++    else if (d.indexed != (p->_settings.indexType != MTLTessellationControlPointIndexTypeNone)) problem = @"tessellationControlPointIndexType of the pipeline does not fit the draw (indexed or not)";
++    else if (d.indexed && !cornerIndices) problem = @"indexed patches need a buffer with the indices";
++    else if ((d.patchIndexAt & 3u) != 0 || (d.cornerIndexAt & (p->_settings.indexType == MTLTessellationControlPointIndexTypeUInt32 ? 3u : 1u)) != 0 || (d.argumentsAt & 3u) != 0) problem = @"offset of a buffer for patches not aligned";
++    else if (arguments && !holds(arguments, d.argumentsAt, 16u)) problem = @"arguments of patches beyond the end of their buffer";
++    const BOOL perPatch = p && (p->_settings.step & 1u) != 0u, perInstance = p && (p->_settings.step & 2u) != 0u;
++    const uint32_t bytes = p && p->_settings.quad ? 12u : 8u;
++    if (!problem && !arguments) {
++        const uint64_t patches = (uint64_t)d.start + d.count;
++        if (patches > UINT32_MAX || (uint64_t)d.base + d.instances > UINT32_MAX) problem = @"too many patches";
++        else if (patchIndices && !holds(patchIndices, d.patchIndexAt, patches * 4u)) problem = @"patch indices beyond the end of their buffer";
++        else if (!holds(factors, e->_offset, bytes + (perPatch ? (patches - 1u) * bytes : 0u) + (perInstance ? ((uint64_t)d.base + d.instances - 1u) * e->_stride : 0u))) problem = @"tessellation factors beyond the end of their buffer";
++    }
++    if (problem) return [self _recordError:NM_V2_ERR_INVALID_ARG message:problem];
++    e->_drawing = YES;
++    const BOOL flushed = [self _flushDrawState];
++    e->_drawing = NO;
++    if (!flushed) return;
++    for (NMV2Buffer *b : {factors, patchIndices, cornerIndices, arguments})
++        if (b) [self useResource:b usage:MTLResourceUsageRead];
++    NMV2PatchStages *stages = p->_stages;
++    const BOOL first = e->_batch != _cmdBuf->_batch; // the pass goes into this batch from here on
++    if (first || e->_pipeline != _pipeline) {
++        const NmV2ResourceInfo *const all[] = {&stages->_memory->_res, &stages->_code[0]->_res, &stages->_code[1]->_res, &_pipeline->_sdsSlab->_res, &_pipeline->_vsRes};
++        for (const NmV2ResourceInfo *r : all) {
++            const int32_t rc = nm_v2_batch_use_resource(_cmdBuf->_batch, r->token_id, r->token_generation, r->token_kind, r->token_flags, r == all[0] ? 1u : 0u);
++            if (rc != NM_V2_OK) return [self _recordError:rc message:@"nm_v2_batch_use_resource failed for patches"];
++        }
++        nm_v2_cb_retain_fast(_cmdBuf, _pipeline);
++        nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
++        e->_pipeline = _pipeline;
++    }
++
++    nm::tess::Params params{};
++    params.factors = factors->_res.gpu_va + e->_offset;
++    params.instanceStride = perInstance ? (uint32_t)e->_stride : 0u;
++    params.patchStride = perPatch ? bytes : 0u;
++    params.scale = p->_settings.scaled ? e->_scale : 1.0f;
++    params.patchIndices = patchIndices ? patchIndices->_res.gpu_va + d.patchIndexAt : 0u;
++    params.cornerIndices = cornerIndices ? cornerIndices->_res.gpu_va + d.cornerIndexAt : 0u;
++    params.factorsOut = stages->_memory->_res.gpu_va;
++    params.records = params.factorsOut + nm::tess::kFactorBytes;
++    params.maxFactor = (float)p->_settings.maxFactor;
++    params.flags = (p->_settings.mode == MTLTessellationPartitionModePow2 ? nm::tess::kPowersOfTwo : 0u) |
++                   (p->_settings.indexType == MTLTessellationControlPointIndexTypeUInt32 ? nm::tess::kWideCorners : 0u);
++    params.corners = (uint32_t)d.corners;
++
++    // Slot 0 of a run holds the parameters, the packets follow.
++    namespace ds = nm::draw_slots;
++    constexpr uint32_t kMost = 12u, kRuns = (16384u - ds::kHeaderBytes) / ds::kSlotBytes;
++    if (!e->_run || e->_used + kMost > kRuns) {
++        e->_run = nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device, nullptr, 0, 16384u, YES);
++        e->_used = 0u;
++        if (!e->_run || e->_run->_res.token_id == 0) return [self _recordError:NM_V2_ERR_BACKEND message:@"no memory for drawing patches"];
++        [_cmdBuf->_retainedObjects addObject:e->_run];
++    }
++    const NmV2ResourceInfo &run = e->_run->_res;
++    const uint32_t at = ds::kHeaderBytes + e->_used * ds::kSlotBytes;
++    NmPatchDraw draw{};
++    draw.state_va = _pipeline->_sdsVa;
++    draw.state_words = _pipeline->_sdsDwords;
++    if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0u) {
++        draw.ds_constants_index = (uint32_t)_pipeline->_vsConstsUboIdx;
++        draw.ds_constants_bytes = _pipeline->_vsConstantDataSize;
++        draw.ds_constants_va = _pipeline->_vsRes.gpu_va + _pipeline->_vsConstantDataOffset;
++    }
++    draw.patch_start = (uint32_t)d.start;
++    draw.patch_count = (uint32_t)d.count;
++    draw.base_instance = (uint32_t)d.base;
++    draw.instances = (uint32_t)d.instances;
++    draw.params_va = run.gpu_va + at;
++    draw.factors_out = first ? params.factorsOut : 0u;
++    draw.indirect_va = arguments ? arguments->_res.gpu_va + d.argumentsAt : 0u;
++    uint32_t words[(kMost - 1u) * ds::kSlotWords], count = 0u;
++    if (nm_pm4_a740_patch_draw(&p->_program, &draw, words, (uint32_t)std::size(words), &count) != NM_EMIT_OK) return [self _recordError:NM_V2_ERR_EMIT message:@"the packets for drawing patches could not be made"];
++    uint8_t *to = (uint8_t *)run.cpu_ptr + at;
++    memcpy(to, &params, sizeof(params));
++    memcpy(to + ds::kSlotBytes, words, count * sizeof(uint32_t));
++    NMV2DeviceState *st = nm_v2_state(_cmdBuf->_device);
++    nm_v2_resource_mark_cpu_written(st->_dev, run.token_id, run.token_generation, run.token_kind, run.token_flags);
++    const int32_t rc = nm_v2_batch_draw_slots(_cmdBuf->_batch, run.token_id, run.token_generation, run.token_kind, run.token_flags, e->_used + 1u, count / ds::kSlotWords, 0u, 0u, 0u, 0u, 0u);
++    if (rc != NM_V2_OK) return [self _recordError:rc message:@"nm_v2_batch_draw_slots failed for patches"];
++    e->_used += 1u + count / ds::kSlotWords;
++    e->_batch = _cmdBuf->_batch;
++    _hasDrawnInPass = YES;
++    _cmdBuf->_diagDrawCount += 1u;
++    _cmdBuf->_hasGpuCommands = YES;
++}
++- (void)drawPatches:(NSUInteger)corners patchStart:(NSUInteger)start patchCount:(NSUInteger)count patchIndexBuffer:(id<MTLBuffer>)patchIndices patchIndexBufferOffset:(NSUInteger)patchIndexAt
++      instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base {
++    [self _drawPatches:{.corners = corners, .start = start, .count = count, .instances = instances, .base = base, .patchIndexAt = patchIndexAt, .patchIndices = patchIndices}];
++}
++- (void)drawPatches:(NSUInteger)corners patchIndexBuffer:(id<MTLBuffer>)patchIndices patchIndexBufferOffset:(NSUInteger)patchIndexAt indirectBuffer:(id<MTLBuffer>)arguments indirectBufferOffset:(NSUInteger)argumentsAt {
++    if (!arguments) return [self _recordError:NM_V2_ERR_INVALID_ARG message:@"patches: indirectBuffer is nil"];
++    [self _drawPatches:{.corners = corners, .patchIndexAt = patchIndexAt, .argumentsAt = argumentsAt, .patchIndices = patchIndices, .arguments = arguments}];
++}
++- (void)drawIndexedPatches:(NSUInteger)corners patchStart:(NSUInteger)start patchCount:(NSUInteger)count patchIndexBuffer:(id<MTLBuffer>)patchIndices patchIndexBufferOffset:(NSUInteger)patchIndexAt
++   controlPointIndexBuffer:(id<MTLBuffer>)cornerIndices controlPointIndexBufferOffset:(NSUInteger)cornerIndexAt instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base {
++    [self _drawPatches:{.corners = corners, .start = start, .count = count, .instances = instances, .base = base, .patchIndexAt = patchIndexAt, .cornerIndexAt = cornerIndexAt,
++                        .patchIndices = patchIndices, .cornerIndices = cornerIndices, .indexed = YES}];
++}
++- (void)drawIndexedPatches:(NSUInteger)corners patchIndexBuffer:(id<MTLBuffer>)patchIndices patchIndexBufferOffset:(NSUInteger)patchIndexAt controlPointIndexBuffer:(id<MTLBuffer>)cornerIndices
++    controlPointIndexBufferOffset:(NSUInteger)cornerIndexAt indirectBuffer:(id<MTLBuffer>)arguments indirectBufferOffset:(NSUInteger)argumentsAt {
++    if (!arguments) return [self _recordError:NM_V2_ERR_INVALID_ARG message:@"patches: indirectBuffer is nil"];
++    [self _drawPatches:{.corners = corners, .patchIndexAt = patchIndexAt, .cornerIndexAt = cornerIndexAt, .argumentsAt = argumentsAt, .patchIndices = patchIndices,
++                        .cornerIndices = cornerIndices, .arguments = arguments, .indexed = YES}];
++}
++@end
++// A part of a parallel encoder: played into the real one later
++@implementation NMV2DeferredRenderCommandEncoder (Tessellation)
++- (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset instanceStride:(NSUInteger)instanceStride {
++    [self _push:^(NMV2RenderCommandEncoder *e) { [e setTessellationFactorBuffer:buffer offset:offset instanceStride:instanceStride]; }];
++}
++- (void)setTessellationFactorScale:(float)scale {
++    [self _push:^(NMV2RenderCommandEncoder *e) { [e setTessellationFactorScale:scale]; }];
++}
++- (void)drawPatches:(NSUInteger)corners patchStart:(NSUInteger)start patchCount:(NSUInteger)count patchIndexBuffer:(id<MTLBuffer>)patchIndices patchIndexBufferOffset:(NSUInteger)patchIndexAt
++      instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base {
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e drawPatches:corners patchStart:start patchCount:count patchIndexBuffer:patchIndices patchIndexBufferOffset:patchIndexAt instanceCount:instances baseInstance:base];
++    }];
++}
++- (void)drawPatches:(NSUInteger)corners patchIndexBuffer:(id<MTLBuffer>)patchIndices patchIndexBufferOffset:(NSUInteger)patchIndexAt indirectBuffer:(id<MTLBuffer>)arguments indirectBufferOffset:(NSUInteger)argumentsAt {
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e drawPatches:corners patchIndexBuffer:patchIndices patchIndexBufferOffset:patchIndexAt indirectBuffer:arguments indirectBufferOffset:argumentsAt];
++    }];
++}
++- (void)drawIndexedPatches:(NSUInteger)corners patchStart:(NSUInteger)start patchCount:(NSUInteger)count patchIndexBuffer:(id<MTLBuffer>)patchIndices patchIndexBufferOffset:(NSUInteger)patchIndexAt
++   controlPointIndexBuffer:(id<MTLBuffer>)cornerIndices controlPointIndexBufferOffset:(NSUInteger)cornerIndexAt instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base {
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e drawIndexedPatches:corners patchStart:start patchCount:count patchIndexBuffer:patchIndices patchIndexBufferOffset:patchIndexAt controlPointIndexBuffer:cornerIndices
++            controlPointIndexBufferOffset:cornerIndexAt instanceCount:instances baseInstance:base];
++    }];
++}
++- (void)drawIndexedPatches:(NSUInteger)corners patchIndexBuffer:(id<MTLBuffer>)patchIndices patchIndexBufferOffset:(NSUInteger)patchIndexAt controlPointIndexBuffer:(id<MTLBuffer>)cornerIndices
++    controlPointIndexBufferOffset:(NSUInteger)cornerIndexAt indirectBuffer:(id<MTLBuffer>)arguments indirectBufferOffset:(NSUInteger)argumentsAt {
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e drawIndexedPatches:corners patchIndexBuffer:patchIndices patchIndexBufferOffset:patchIndexAt controlPointIndexBuffer:cornerIndices controlPointIndexBufferOffset:cornerIndexAt
++               indirectBuffer:arguments indirectBufferOffset:argumentsAt];
++    }];
++}
++@end
++#pragma clang diagnostic pop

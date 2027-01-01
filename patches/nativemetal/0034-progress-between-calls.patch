@@ -1,0 +1,39 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Packet format from Mesa 26.2.0-devel (85fda3b; adreno_pm4.xml; MIT). Needs 0032.
+
+The kernel driver ends a job whose fence and whose place in the packets have not moved for a second. The command processor reads thousands of
+encoded draws ahead of the drawing, so a job that was only slow looked like one that hangs, and was cut. It now waits for the drawing after each
+piece of 16384 commands, so its place moves while the GPU works. One word per piece; passes without encoded commands are unchanged.
+A piece that draws for longer than the kernel waits is still cut.
+
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 6f666cf..2cde79b 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -4029,7 +4029,7 @@ static bool condition_for_each(uint32_t count) { return count <= draw_slots::kFe
+ 
+ uint32_t draw_slots_dwords(uint32_t count, bool ranged) {
+     const uint32_t calls = count / draw_slots::kSlotsPerCall + 1u;
+-    if (!ranged) return 32u + 4u * calls;
++    if (!ranged) return 32u + 5u * calls;
+     return condition_for_each(count) ? 96u + 18u * count : 256u + 64u * calls;
+ }
+ 
+@@ -4091,6 +4091,9 @@ static NmEmitStatus emit_calculated_calls(IbWriter &writer, uint64_t slots_va, u
+         only_if(left, 0u - ds::kSlotWords / 2u, kCall); // anything left
+         put(CP_INDIRECT_BUFFER, {lo(jump), hi(jump), ds::kJumpWords});
+         if (count - done > ds::kSlotsPerCall) {
++            // The command processor reads far ahead of what is drawn. Where it stands is all that the kernel's hang check sees of a long job, so it
++            // waits here, and the check sees it move: GravityMark's 50000 draws took more than a second once and were cut off.
++            put(CP_WAIT_FOR_IDLE, {});
+             add(address, address, step, false, true);
+             add(length, length, call_words, true);
+             add(left, left, call_words);
+@@ -4129,6 +4132,7 @@ NmEmitStatus emit_draw_slots(IbWriter &writer, uint64_t slots_va, uint32_t count
+         for (uint32_t done = 0; done < count; done += ds::kSlotsPerCall) {
+             st = call(slots_va + uint64_t(done) * ds::kSlotBytes, std::min(count - done, ds::kSlotsPerCall));
+             if (st != NM_EMIT_OK) return st;
++            if (count - done > ds::kSlotsPerCall && (st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0)) != NM_EMIT_OK) return st;
+         }
+         return NM_EMIT_OK;
+     }

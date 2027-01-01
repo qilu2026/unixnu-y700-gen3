@@ -1,0 +1,45 @@
+SPDX-License-Identifier: MIT
+Written for this driver
+
+Kernels with buffers of more than 128 MB have variants for up to eight group sizes instead of four; the one for any size takes up to 200 times as long.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 6c51a20..a3cceae 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -9192,6 +9192,7 @@ @interface NMV2ComputePipelineState : NMV2Object <MTLComputePipelineState> {
+     MTLLinkedFunctions *_linkedFunctionsDescriptor;
+     NSArray *_preloadedLibraries;
+     NSMutableDictionary<NSNumber *, id> *_tpgSpecCache;
++    uint8_t _tpgSpecSizes[2];                 // how many group sizes have been tried: [0] ordinary, [1] with big buffers
+     NMV2Lock _lock;
+     BOOL _isTpgSpecialized;
+     BOOL _inParts;                    // traces rays (RayTracing.inc): large dispatches run as several jobs
+@@ -18272,8 +18273,8 @@ - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLS
+     }();
+     if (sDisableTpgSpec && !big) return self;
+     // With an unknown group size a shader with barriers gets registers for 1024 threads (calc_limit_pressure_for_cs_with_barrier in Mesa's
+-    // ir3_ra.c: 12 instead of up to 48) and spills the rest. So the variant for big buffers is made for the group size, too, up to four sizes;
+-    // zero stands for the one that takes any size.
++    // ir3_ra.c: 12 instead of up to 48) and spills the rest. So the variant for big buffers is made for the group size, too, up to eight
++    // sizes (the one for any size may take 200 times as long), other variants up to four; zero stands for the one that takes any size.
+     NSUInteger w = tpg.width, h = tpg.height, d = tpg.depth;
+     if (w == 0 || h == 0 || d == 0 || w > 1024 || h > 1024 || d > 1024 || (w * h * d) > 1024 || (big && sDisableTpgSpec)) {
+         if (!big) return self;
+@@ -18285,7 +18286,7 @@ - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLS
+     NMV2_LOCK(self) {
+         id cached = _tpgSpecCache[key];
+         if ([cached isKindOfClass:[NMV2ComputePipelineState class]]) return (NMV2ComputePipelineState *)cached;
+-        without = cached || (_tpgSpecCache.count >= 4u && w);
++        without = cached || (w && _tpgSpecSizes[big ? 1 : 0] >= (big ? 8u : 4u));
+     }
+     if (without) return big && w ? [self _specializedPipelineForThreadsPerThreadgroup:MTLSizeMake(0, 0, 0) bigBuffers:YES] : self;
+     id<MTLDevice> dev = _device;
+@@ -18307,6 +18308,7 @@ - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLS
+         if (!_tpgSpecCache) {
+             _tpgSpecCache = [[NSMutableDictionary alloc] initWithCapacity:4];
+         }
++        if (w && !_tpgSpecCache[key]) _tpgSpecSizes[big ? 1 : 0]++;
+         if (result) {
+             _tpgSpecCache[key] = result;
+         } else {

@@ -1,0 +1,558 @@
+SPDX-License-Identifier: MIT
+Barycentric places, offsets and sample positions as Mesa's ir3 and turnip do them (MIT); bfloat written for this driver.
+
+bfloat, [[barycentric_coord]], interpolate_at_center/_centroid/_offset/_sample and get_sample_position were refused with an error; now they work.
+bfloat is kept as its 16 bits and widened to float only to calculate, compare or convert; rounding is to the nearest, ties to even. A division
+by more than 2^125 is scaled first, because the chip's reciprocal of such a number is 0.
+supportsPullModelInterpolation stays NO unless NATIVE_METAL_PULL_MODEL=1. Shaders that use none of this get the same machine code as before.
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index b99820f..f9728d3 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -233,6 +233,7 @@ enum class AirArgKind : uint8_t {
+     LayerId,
+     ViewportIndex,
+     PrimitiveId,
++    BarycentricCoord,
+     RenderTargetInput,
+     ArgumentBuffer,
+     VisibleFunctionTable,
+@@ -283,6 +284,7 @@ struct AirArgMeta {
+     AirInterpMode interp = AirInterpMode::Smooth;
+     bool sample_interp = false;
+     bool centroid_interp = false;
++    bool interpolant = false;    // metal::interpolant<T>: the shader itself says where
+     std::string stage_io_tag;    // e.g. "generated(2uvDv2_f)" or "user(locn0)"
+     std::string type_name;
+     std::string arg_name;
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+index 7cc006b..9365679 100644
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -230,6 +230,8 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+             arg.kind = AirArgKind::SampleId;
+         } else if (key == "air.sample_mask" || key == "air.sample_mask_in") {
+             arg.kind = AirArgKind::SampleMask;
++        } else if (key == "air.barycentric_coord") {
++            arg.kind = AirArgKind::BarycentricCoord;
+         } else if (key == "air.point_coord") {
+             arg.kind = AirArgKind::PointCoord;
+         } else if (key == "air.thread_position_in_grid") {
+@@ -350,6 +352,8 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+         } else if (key == "air.sample_perspective" || key == "air.sample_no_perspective") {
+             arg.sample_interp = true;
+             if (key == "air.sample_no_perspective") arg.interp = AirInterpMode::NoPerspective;
++        } else if (key == "air.interpolation_function") {
++            arg.interpolant = true;
+         } else if (key == "air.centroid") {
+             arg.centroid_interp = true;
+         } else if (key == "air.arg_type_name") {
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index a35d6f5..89ccb4d 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -42,6 +42,7 @@ enum class PtrKind : uint8_t {
+     Selected,
+     PredicatedOff,
+     GlobalAddr, // 64-bit GPU virtual address or Tier-2 bindless gpuResourceID loaded from memory
++    Interpolant, // metal::interpolant<T>: a fragment input, metal_index is its varying
+     BufferArray, // Metal array<device T*, N> / array_ref<T> [[buffer(loc)]] spanning loc..loc+N-1
+ };
+ 
+@@ -65,6 +66,7 @@ static const char *ptr_kind_name(PtrKind k) {
+         case PtrKind::PredicatedOff: return "PredicatedOff";
+         case PtrKind::GlobalAddr: return "GlobalAddr";
+         case PtrKind::BufferArray: return "BufferArray";
++        case PtrKind::Interpolant: return "Interpolant";
+     }
+     return "Unknown";
+ }
+@@ -1158,8 +1160,27 @@ private:
+         return type_uses_bfloat_rec(tid, vis, 0);
+     }
+ 
++    // bfloat is the upper half of a float. Its 16 bits travel as an integer through memory, vectors, selects and phis (is_fp_type() says no);
++    // only arithmetic, comparisons and conversions widen it. A float has more than twice its digits, so calculating in float and rounding
++    // once more gives the same as rounding once.
++    bool is_bfloat(uint32_t tid) const {
++        if (!cur_mod_ || tid >= cur_mod_->types.size()) return false;
++        const AirType &t = cur_mod_->types[tid];
++        return t.kind == TypeKind::Vector ? is_bfloat(t.elem_type) : t.kind == TypeKind::BFloat16;
++    }
++    nir_def *bfloat_to_float(nir_def *v) { return nir_ishl_imm(&b_, nir_u2u32(&b_, v), 16); }
++    nir_def *float_to_bfloat(nir_def *v) { // to the nearest, ties to even; what is not a number stays none
++        if (v->bit_size != 32u) v = nir_f2f32(&b_, v);
++        nir_def *odd = nir_iand_imm(&b_, nir_ushr_imm(&b_, v, 16), 1);
++        nir_def *near = nir_ushr_imm(&b_, nir_iadd(&b_, nir_iadd_imm(&b_, v, 0x7fff), odd), 16);
++        nir_def *nan = nir_ior_imm(&b_, nir_ushr_imm(&b_, v, 16), 0x7fc0);
++        nir_def *is_nan = nir_ult(&b_, nir_imm_int(&b_, 0x7f800000), nir_iand_imm(&b_, v, 0x7fffffff));
++        return nir_u2u16(&b_, nir_bcsel(&b_, is_nan, nan, near));
++    }
++
+     uint32_t nir_bit_size_for_scalar(const AirType &t) const {
+         switch (t.kind) {
++            case TypeKind::BFloat16: return 16u;
+             case TypeKind::Half:   return opts_.allow_fp16 ? 16u : 32u;
+             case TypeKind::Float:  return 32u;
+             case TypeKind::Double: return 64u;
+@@ -1189,7 +1210,7 @@ private:
+             if (t.elem_type >= cur_mod_->types.size() || !valid_w) return false;
+             const AirType &et = cur_mod_->types[t.elem_type];
+             if (et.kind != TypeKind::Half && et.kind != TypeKind::Float &&
+-                et.kind != TypeKind::Double && et.kind != TypeKind::Integer) {
++                et.kind != TypeKind::Double && et.kind != TypeKind::Integer && et.kind != TypeKind::BFloat16) {
+                 return false;
+             }
+             ncomp = static_cast<uint32_t>(t.count);
+@@ -1198,10 +1219,10 @@ private:
+             return true;
+         }
+         if (t.kind == TypeKind::Half || t.kind == TypeKind::Float ||
+-            t.kind == TypeKind::Double || t.kind == TypeKind::Integer) {
++            t.kind == TypeKind::Double || t.kind == TypeKind::Integer || t.kind == TypeKind::BFloat16) {
+             ncomp = 1;
+             bit_size = nir_bit_size_for_scalar(t);
+-            is_fp = (t.kind != TypeKind::Integer);
++            is_fp = is_fp_type(tid);
+             return true;
+         }
+         return false;
+@@ -1480,6 +1501,53 @@ private:
+             b_.shader->num_inputs = std::max(b_.shader->num_inputs, out_base + 1u);
+             return true;
+         };
++        auto read_primitive_id = [&]() -> bool {
++            // Freedreno ir3 expects Fragment PrimitiveId as a flat VPC varying input
++            // (VARYING_SLOT_PRIMITIVE_ID, Mesa tu_shader.cc:248-251 / ir3_compiler_nir.c:5129)
++            // so ir3 sets reads_primid, allocates a real VPC inloc (flat.b), and exposes
++            // fs_primid_loc to pm4-a740 (VPC_PS_CNTL.primidloc + PC_PS_CNTL.primitiveiden).
++            if (primitive_id_) return true;
++            uint32_t pbase = 0;
++            if (!alloc_frag_input_base(pbase)) return false;
++            struct _nir_load_input_indices idx{};
++            idx.base = static_cast<int>(pbase);
++            idx.range = 1;
++            idx.dest_type = nir_type_uint32;
++            idx.io_semantics.location = VARYING_SLOT_PRIMITIVE_ID;
++            idx.io_semantics.num_slots = 1;
++            primitive_id_ = _nir_build_load_input(&b_, 1, 32, nir_imm_int(&b_, 0), idx);
++            return true;
++        };
++
++        // The rasteriser gives i and j, the shares of its second and third corner. It keeps the direction of the program's vertices, but not where
++        // they begin: an Adreno 750 begins with the vertex of the smallest w, and if several share that, with one that depends on their places.
++        // So we ask: the vertex position comes once flat, which is that of the program's first vertex, and once at each of the three corners.
++        // Two corners never have the same position, or there would be no pixel. nm_air_link_vs_fs connects both inputs to the position.
++        auto find_first_corner = [&]() -> bool {
++            if (first_is_second_) return true;
++            uint32_t at_corner = 0, flat = 0;
++            if (!alloc_frag_input_base(at_corner) || !alloc_frag_input_base(flat)) return false;
++            struct _nir_load_input_indices fi{};
++            fi.base = static_cast<int>(flat);
++            fi.range = 1;
++            fi.dest_type = nir_type_float32;
++            fi.io_semantics.location = VARYING_SLOT_TEX1;
++            fi.io_semantics.num_slots = 1;
++            nir_def *first = _nir_build_load_input(&b_, 4, 32, nir_imm_int(&b_, 0), fi), *off[3];
++            for (int k = 0; k < 3; ++k) {
++                struct _nir_load_interpolated_input_indices ci{};
++                ci.base = static_cast<int>(at_corner);
++                ci.dest_type = nir_type_float32;
++                ci.io_semantics.location = VARYING_SLOT_TEX0;
++                ci.io_semantics.num_slots = 1;
++                nir_def *corner = _nir_build_load_interpolated_input(&b_, 4, 32, nir_imm_vec2(&b_, k == 1 ? 1.0f : 0.0f, k == 2 ? 1.0f : 0.0f), nir_imm_int(&b_, 0), ci);
++                nir_def *d = nir_fabs(&b_, nir_fsub(&b_, corner, first));
++                off[k] = nir_fadd(&b_, nir_fadd(&b_, nir_channel(&b_, d, 0), nir_channel(&b_, d, 1)), nir_channel(&b_, d, 3)); // x, y, w
++            }
++            first_is_second_ = nir_iand(&b_, nir_flt(&b_, off[1], off[0]), nir_fge(&b_, off[2], off[1]));
++            first_is_third_ = nir_iand(&b_, nir_flt(&b_, off[2], off[0]), nir_flt(&b_, off[2], off[1]));
++            return true;
++        };
+ 
+         av = AirVal{};
+         av.type_id = tid;
+@@ -1847,21 +1915,22 @@ private:
+                 av.ssa = cast_sysval_to_type(_nir_build_load_input(&b_, 1, 32, nir_imm_int(&b_, 0), idx), tid);
+                 break;
+             }
++            case AirArgKind::BarycentricCoord: {
++                uint32_t nc = 3, bs = 32;
++                bool fp = true;
++                if (entry_.stage != AirStage::Fragment || !get_vec_info(tid, nc, bs, fp) || !fp || nc > 3u) return unsupported_arg(arg);
++                nir_def *ij = barycentric(Where::Center, arg.interp == AirInterpMode::NoPerspective, nullptr);
++                if (!find_first_corner()) return false;
++                nir_def *i = nir_channel(&b_, ij, 0), *j = nir_channel(&b_, ij, 1), *rest = nir_fsub(&b_, nir_fsub_imm(&b_, 1.0, i), j);
++                auto turned = [&](nir_def *a, nir_def *b, nir_def *c) { return nir_bcsel(&b_, first_is_second_, b, nir_bcsel(&b_, first_is_third_, c, a)); };
++                nir_def *v[3] = {turned(rest, i, j), turned(i, j, rest), turned(j, rest, i)};
++                av.ssa = cast_sysval_to_type(nir_vec(&b_, v, nc), tid);
++                break;
++            }
+             case AirArgKind::PrimitiveId: {
+                 if (entry_.stage == AirStage::Fragment) {
+-                    // Freedreno ir3 expects Fragment PrimitiveId as a flat VPC varying input
+-                    // (VARYING_SLOT_PRIMITIVE_ID, Mesa tu_shader.cc:248-251 / ir3_compiler_nir.c:5129)
+-                    // so ir3 sets reads_primid, allocates a real VPC inloc (flat.b), and exposes
+-                    // fs_primid_loc to pm4-a740 (VPC_PS_CNTL.primidloc + PC_PS_CNTL.primitiveiden).
+-                    uint32_t pbase = 0;
+-                    if (!alloc_frag_input_base(pbase)) return false;
+-                    struct _nir_load_input_indices idx{};
+-                    idx.base = static_cast<int>(pbase);
+-                    idx.range = 1;
+-                    idx.dest_type = nir_type_uint32;
+-                    idx.io_semantics.location = VARYING_SLOT_PRIMITIVE_ID;
+-                    idx.io_semantics.num_slots = 1;
+-                    av.ssa = cast_sysval_to_type(_nir_build_load_input(&b_, 1, 32, nir_imm_int(&b_, 0), idx), tid);
++                    if (!read_primitive_id()) return false;
++                    av.ssa = cast_sysval_to_type(primitive_id_, tid);
+                 } else {
+                     av.ssa = cast_sysval_to_type(nir_load_primitive_id(&b_), tid);
+                 }
+@@ -2042,6 +2111,7 @@ private:
+                 }
+                 uint32_t nc = 1, bs = 32;
+                 bool fp = false;
++                if (type_uses_bfloat(tid)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "bfloat as a fragment input");
+                 get_vec_info(tid, nc, bs, fp);
+                 const unsigned imode = (arg.interp == AirInterpMode::Flat)
+                                            ? INTERP_MODE_FLAT
+@@ -2054,6 +2124,14 @@ private:
+                 if (starts_with(arg.stage_io_tag, "user(") || starts_with(arg.stage_io_tag, "generated(")) {
+                     meta_.input_name_by_slot[vslot] = arg.stage_io_tag;
+                 }
++                if (arg.interpolant) { // read by air.interpolate_*, at the place each call names
++                    av.is_ptr = true;
++                    av.ptr.kind = PtrKind::Interpolant;
++                    av.ptr.metal_index = loc;
++                    av.ptr.byte_offset = nir_imm_int(&b_, 0);
++                    b_.shader->num_inputs = std::max(b_.shader->num_inputs, loc + 1);
++                    break;
++                }
+                 if (imode == INTERP_MODE_FLAT) {
+                     // On Adreno A6XX/A7XX, VPC always carries 32-bit values and flat.b cannot
+                     // downconvert f32->f16 (Mesa ir3_nir.c:1012-1018). Load flat <32-bit varyings
+@@ -2185,11 +2263,33 @@ private:
+         return true;
+     }
+ 
++    nir_def *primitive_id_ = nullptr; // of a fragment, read once
++    nir_def *first_is_second_ = nullptr, *first_is_third_ = nullptr; // where the program's first vertex is among the rasteriser's corners
++    enum class Where { Center, Centroid, Sample, Offset };
++
++    // Places in a pixel count from its upper left corner, as in Metal.
++    nir_def *sample_position(nir_def *index) {
++        const uint32_t samples = opts_.single_sample ? 1u : std::max(opts_.raster_sample_count, opts_.local_size_override[0]);
++        if (samples <= 1u) return nir_imm_vec2(&b_, 0.5f, 0.5f);
++        return nir_load_sample_pos_from_id(&b_, 32, index->bit_size == 32u ? index : nir_u2u32(&b_, index));
++    }
++
++    nir_def *barycentric(Where where, bool linear, nir_def *at) {
++        const unsigned mode = linear ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
++        if (where == Where::Center) return nir_load_barycentric_pixel(&b_, 32, .interp_mode = mode);
++        if (where == Where::Centroid) return nir_load_barycentric_centroid(&b_, 32, .interp_mode = mode);
++        at = nir_fadd_imm(&b_, at, -0.5); // from the centre
++        if (linear) return nir_load_barycentric_at_offset(&b_, 32, at, .interp_mode = mode);
++        // As Mesa's ir3_nir_lower_load_barycentric_at_offset (MIT), but with 1/w where that has w: only i/w, j/w and 1/w change evenly over the picture.
++        b_.shader->info.fs.needs_coarse_quad_helper_invocations = true;
++        nir_def *ij = nir_load_barycentric_pixel(&b_, 32, .interp_mode = mode), *rhw = nir_load_persp_center_rhw_ir3(&b_, 32);
++        nir_def *even = nir_vec3(&b_, nir_fmul(&b_, nir_channel(&b_, ij, 0), rhw), nir_fmul(&b_, nir_channel(&b_, ij, 1), rhw), rhw), *there = even;
++        there = nir_fmad(&b_, nir_replicate(&b_, nir_channel(&b_, at, 0), 3), nir_ddx(&b_, even), there);
++        there = nir_fmad(&b_, nir_replicate(&b_, nir_channel(&b_, at, 1), 3), nir_ddy(&b_, even), there);
++        return nir_fmul(&b_, nir_trim_vector(&b_, there, 2), nir_replicate(&b_, nir_frcp(&b_, nir_channel(&b_, there, 2)), 2));
++    }
++
+     AirVal make_zero_val(uint32_t tid) {
+-        if (type_uses_bfloat(tid)) {
+-            fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
+-            return AirVal{};
+-        }
+         AirVal av;
+         av.type_id = tid;
+         if (tid >= cur_mod_->types.size()) {
+@@ -2228,8 +2328,7 @@ private:
+     nir_def *make_scalar_const_float(uint32_t tid, uint64_t raw_bits) {
+         const AirType &t = cur_mod_->types[tid];
+         if (t.kind == TypeKind::BFloat16) {
+-            fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
+-            return nullptr;
++            return nir_imm_intN_t(&b_, raw_bits & 0xFFFFu, 16);
+         }
+         if (t.kind == TypeKind::Half) {
+             const uint16_t h = static_cast<uint16_t>(raw_bits & 0xFFFFu);
+@@ -2277,10 +2376,6 @@ private:
+             av.ssa = make_scalar_const_float(c.type_id, c.int_val);
+             return av;
+         }
+-        if (type_uses_bfloat(c.type_id)) {
+-            (void)fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat constant (BF16 lowering not implemented)");
+-            return av;
+-        }
+         if (c.kind == ValueKind::ConstDataSeq) {
+             const AirType &t = cur_mod_->types[c.type_id];
+             if (t.kind == TypeKind::Vector && t.count > 0 && t.count <= 16) {
+@@ -2882,9 +2977,6 @@ private:
+     }
+ 
+     bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out) {
+-        if (type_uses_bfloat(res_tid)) {
+-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
+-        }
+         out.type_id = res_tid;
+         if (ptr.kind == PtrKind::PredicatedOff ||
+             (ptr.kind == PtrKind::Invalid && ptr.is_null_or_dead_const)) {
+@@ -3445,9 +3537,6 @@ private:
+     }
+ 
+     bool lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align) {
+-        if (type_uses_bfloat(val.type_id)) {
+-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
+-        }
+         if (ptr.kind == PtrKind::PredicatedOff ||
+             (ptr.kind == PtrKind::Invalid && ptr.is_null_or_dead_const)) {
+             return true;
+@@ -3940,6 +4029,15 @@ private:
+             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "cast to unsupported destination type");
+         }
+         nir_def *s = src.ssa;
++        if (opcode >= 3u && opcode <= 8u && (is_bfloat(src.type_id) || is_bfloat(dst_tid))) {
++            AirVal wide = src;
++            if (is_bfloat(src.type_id)) wide.ssa = bfloat_to_float(s);
++            if (opcode <= 4u) { out.ssa = float_to_int(wide.ssa, dbs, opcode == 4u); return true; }
++            if (opcode <= 6u) wide.ssa = s->bit_size == 1 ? nir_b2f32(&b_, s) : opcode == 5u ? nir_u2f32(&b_, s) : nir_i2f32(&b_, s);
++            if (opcode == 6u && s->bit_size == 1) wide.ssa = nir_fneg(&b_, wide.ssa);
++            out.ssa = is_bfloat(dst_tid) ? float_to_bfloat(wide.ssa) : wide.ssa->bit_size == dbs ? wide.ssa : nir_f2fN(&b_, wide.ssa, dbs);
++            return true;
++        }
+         const uint32_t sbs = s->bit_size;
+         switch (opcode) {
+             case 0: // Trunc
+@@ -3993,6 +4091,24 @@ private:
+         }
+     }
+ 
++    // A whole number as float, rounded to odd: a second rounding to fewer digits then gives what rounding once would.
++    nir_def *int_to_float_odd(nir_def *v, bool is_signed) {
++        const unsigned bs = v->bit_size;
++        nir_def *neg = is_signed ? nir_ilt_imm(&b_, v, 0) : nir_imm_false(&b_);
++        nir_def *m = is_signed ? nir_bcsel(&b_, neg, nir_ineg(&b_, v), v) : v;
++        nir_def *msb = bs == 64u ? nullptr : nir_ufind_msb(&b_, m);
++        if (bs == 64u) {
++            nir_def *hi = nir_u2u32(&b_, nir_ushr_imm(&b_, m, 32));
++            msb = nir_bcsel(&b_, nir_ine_imm(&b_, hi, 0), nir_iadd_imm(&b_, nir_ufind_msb(&b_, hi), 32), nir_ufind_msb(&b_, nir_u2u32(&b_, m)));
++        }
++        nir_def *cut = nir_imax_imm(&b_, nir_iadd_imm(&b_, msb, -15), 0), *top = nir_ushr(&b_, m, cut); // the first 16 digits
++        nir_def *rest = nir_ine(&b_, nir_ishl(&b_, top, cut), m);                                      // is any other set?
++        nir_def *f = nir_u2f32(&b_, nir_u2uN(&b_, top, 32));
++        f = nir_bcsel(&b_, rest, nir_iadd_imm(&b_, f, 1), f);
++        f = nir_bcsel(&b_, nir_ieq_imm(&b_, m, 0), f, nir_iadd(&b_, f, nir_ishl_imm(&b_, cut, 23)));
++        return nir_bcsel(&b_, neg, nir_ior_imm(&b_, f, 0x80000000u), f);
++    }
++
+     nir_def *lower_air_convert(const std::string &name, nir_def *src) {
+         // Pattern: air.convert.<dst_cls>.<dst_ty>.<src_cls>.<src_ty>[.sat][_rte|_rtz|_rtp|_rtn]
+         // Example: air.convert.f.f32.u.i32, air.convert.u.i32.f.f32, air.convert.f.v2f32.u.v2i16
+@@ -6298,6 +6414,36 @@ private:
+             return true;
+         }
+ 
++        if (starts_with(name, "air.interpolate_")) {
++            if (args.empty() || !args[0].is_ptr || args[0].ptr.kind != PtrKind::Interpolant)
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "an interpolant that is not a fragment input itself: " + name);
++            uint32_t nc = 1, bs = 32;
++            bool fp = false;
++            if (!get_vec_info(inst.type_id, nc, bs, fp) || !fp || nc > 4u) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported type of " + name);
++            const bool linear = contains(name, "_no_perspective");
++            const Where where = contains(name, "_centroid_") ? Where::Centroid : contains(name, "_offset_") ? Where::Offset
++                              : contains(name, "_sample_") ? Where::Sample : Where::Center;
++            nir_def *at = nullptr;
++            if (where == Where::Offset || where == Where::Sample) {
++                if (args.size() < 2u || !args[1].ssa) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " without its place");
++                at = where == Where::Sample ? sample_position(args[1].ssa) : args[1].ssa->bit_size == 32u ? args[1].ssa : nir_f2f32(&b_, args[1].ssa);
++            }
++            struct _nir_load_interpolated_input_indices idx{};
++            idx.base = static_cast<int>(args[0].ptr.metal_index);
++            idx.component = 0;
++            idx.dest_type = nir_alu_type_for(inst.type_id);
++            idx.io_semantics.location = VARYING_SLOT_VAR0 + args[0].ptr.metal_index;
++            idx.io_semantics.num_slots = 1;
++            out.ssa = _nir_build_load_interpolated_input(&b_, nc, bs, barycentric(where, linear, at), nir_imm_int(&b_, 0), idx);
++            return true;
++        }
++        if (starts_with(name, "air.get_sample_position.")) {
++            if (entry_.stage != AirStage::Fragment || args.empty() || !args[0].ssa)
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "get_sample_position outside of a fragment function");
++            out.ssa = sample_position(args[0].ssa);
++            return true;
++        }
++
+         // Render-target raster sample count query (MSL get_num_samples() -> air.get_num_samples{.i32,.i16})
+         if (name == "air.get_num_samples.i32" || name == "air.get_num_samples.i16" ||
+             name == "air.get_num_samples") {
+@@ -6344,6 +6490,52 @@ private:
+         }
+ 
+         // Conversions
++        // bfloat in calls: what only moves bits takes it as it is, conversions and the few functions of <= 2 numbers go through float.
++        if (is_bfloat(inst.type_id) || std::any_of(args.begin(), args.end(), [&](const AirVal &a) { return !a.is_ptr && is_bfloat(a.type_id); })) {
++            const bool convert = starts_with(name, "air.convert."), number = starts_with(name, "llvm.minnum.") || starts_with(name, "llvm.maxnum.") ||
++                               starts_with(name, "llvm.fabs.") || starts_with(name, "llvm.copysign.");
++            const bool moves = contains(name, "_shuffle") || contains(name, "_broadcast");
++            // a * b + c where the compiler may choose: rounded after each step, as if written out. The product of two bfloats is exact in float.
++            if (starts_with(name, "llvm.fmuladd.") && args.size() >= 3u && args[0].ssa && args[1].ssa && args[2].ssa) {
++                nir_def *product = float_to_bfloat(nir_fmul(&b_, bfloat_to_float(args[0].ssa), bfloat_to_float(args[1].ssa)));
++                out.ssa = float_to_bfloat(nir_fadd(&b_, bfloat_to_float(product), bfloat_to_float(args[2].ssa)));
++                return true;
++            }
++            if (is_bfloat(inst.type_id) && !args.empty() && args[0].ssa && is_bfloat(args[0].type_id)) { // of one number, with an exact result or enough digits
++                nir_def *x = bfloat_to_float(args[0].ssa), *r = nullptr;
++                if (starts_with(name, "llvm.floor.")) r = nir_ffloor(&b_, x);
++                else if (starts_with(name, "llvm.ceil.")) r = nir_fceil(&b_, x);
++                else if (starts_with(name, "llvm.trunc.")) r = nir_ftrunc(&b_, x);
++                else if (starts_with(name, "llvm.rint.") || starts_with(name, "llvm.nearbyint.") || starts_with(name, "llvm.roundeven.")) r = nir_fround_even(&b_, x);
++                else if (starts_with(name, "llvm.sqrt.")) r = nir_fsqrt(&b_, x);
++                if (r) {
++                    out.ssa = float_to_bfloat(r);
++                    return true;
++                }
++            }
++            if (convert || number) {
++                std::string as_float = name;
++                for (size_t p; (p = as_float.find("bf16")) != std::string::npos;) as_float.replace(p, 4, "f32");
++                nir_def *a[2] = {nullptr, nullptr};
++                for (size_t i = 0; i < args.size() && i < 2u; ++i)
++                    if (args[i].ssa) a[i] = is_bfloat(args[i].type_id) ? bfloat_to_float(args[i].ssa) : args[i].ssa;
++                nir_def *r = nullptr;
++                if (!a[0]) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "bfloat call without a value: " + name);
++                if (convert) {
++                    // From a wide integer rounding twice may differ from rounding once: 24 digits hold what 8 need unless bits are lost before.
++                    if (is_bfloat(inst.type_id) && args[0].ssa->bit_size >= 32u && !contains(name, ".f.f")) r = int_to_float_odd(a[0], contains(name, ".s."));
++                    else r = lower_air_convert(as_float, a[0]);
++                }
++                else if (starts_with(name, "llvm.fabs.")) r = nir_iand_imm(&b_, a[0], 0x7fffffff);
++                else if (!a[1]) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "bfloat call without a second value: " + name);
++                else if (starts_with(name, "llvm.copysign.")) r = nir_ior(&b_, nir_iand_imm(&b_, a[0], 0x7fffffff), nir_iand_imm(&b_, a[1], 0x80000000u));
++                else r = starts_with(name, "llvm.minnum.") ? nir_fmin(&b_, a[0], a[1]) : nir_fmax(&b_, a[0], a[1]);
++                if (!r) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported bfloat conversion: " + name);
++                out.ssa = is_bfloat(inst.type_id) ? float_to_bfloat(r) : r;
++                return true;
++            }
++            if (!moves) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported function of bfloat: " + name);
++        }
+         if (starts_with(name, "air.convert.") && !args.empty() && args[0].ssa) {
+             nir_def *r = lower_air_convert(name, args[0].ssa);
+             if (!r) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported air.convert variant: " + name);
+@@ -8150,21 +8342,6 @@ private:
+     bool lower_non_term_inst(const AirFunction &fn,
+                              const AirInst &inst,
+                              std::unordered_map<uint32_t, AirVal> &vals) {
+-        if (type_uses_bfloat(inst.type_id) || (inst.aux_type_id != 0u && type_uses_bfloat(inst.aux_type_id))) {
+-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat instruction (BF16 lowering not implemented)");
+-        }
+-        for (uint32_t op_id : inst.operands) {
+-            auto vit = vals.find(op_id);
+-            if (vit != vals.end()) {
+-                if (type_uses_bfloat(vit->second.type_id)) {
+-                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat operand (BF16 lowering not implemented)");
+-                }
+-            } else if (const AirConstant *mc = cur_mod_->lookup_constant(&fn, op_id)) {
+-                if (type_uses_bfloat(mc->type_id)) {
+-                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat constant operand (BF16 lowering not implemented)");
+-                }
+-            }
+-        }
+         b_.fp_math_ctrl = math_control(inst);
+         AirVal res;
+         res.type_id = inst.type_id;
+@@ -8178,13 +8355,22 @@ private:
+                 AirVal rv = get_val(fn, vals, inst.operands[1]);
+                 if (!lv.ssa || !rv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "BinOp missing SSA operand");
+                 nir_def *a = lv.ssa, *c = rv.ssa;
+-                const bool fp = is_fp_type(inst.type_id);
++                const bool bf = is_bfloat(inst.type_id);
++                if (bf) { a = bfloat_to_float(a); c = bfloat_to_float(c); }
++                const bool fp = bf || is_fp_type(inst.type_id);
+                 if (fp) {
+                     switch (inst.opcode) {
+                         case 0: res.ssa = nir_fadd(&b_, a, c); break;
+                         case 1: res.ssa = nir_fsub(&b_, a, c); break;
+                         case 2: res.ssa = nir_fmul(&b_, a, c); break;
+                         case 3: case 4: // rounded once unless the instruction allows a reciprocal
++                            if (bf && !(inst.flags & 0x11u)) {
++                                // No quotient of two bfloats lies halfway between two, so the chip's float division is exact enough. Only 1/c is
++                                // too small for a normal number, and becomes 0, if c is above 2^126.
++                                nir_def *s = nir_bcsel(&b_, nir_fgt_imm(&b_, nir_fabs(&b_, c), 0x1p125), nir_imm_float(&b_, 0x1p-4f), nir_imm_float(&b_, 1.0f));
++                                res.ssa = nir_fdiv(&b_, nir_fmul(&b_, a, s), nir_fmul(&b_, c, s));
++                                break;
++                            }
+                             if (a->bit_size == 16u) {
+                                 res.ssa = half_through_single("div", a, c, !(inst.flags & 0x11u) && (math_control(inst) & nir_fp_no_reassoc));
+                                 break;
+@@ -8197,6 +8383,7 @@ private:
+                             break;
+                         default: return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported FP BinOp " + std::to_string(inst.opcode));
+                     }
++                    if (bf) res.ssa = float_to_bfloat(res.ssa);
+                 } else {
+                     switch (inst.opcode) {
+                         case 0:  res.ssa = nir_iadd(&b_, a, c); break;
+@@ -8222,7 +8409,7 @@ private:
+                 AirVal av = get_val(fn, vals, inst.operands[0]);
+                 if (!av.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "UnOp missing SSA operand");
+                 if (inst.opcode == 0) {
+-                    res.ssa = nir_fneg(&b_, av.ssa);
++                    res.ssa = is_bfloat(inst.type_id) ? nir_ixor(&b_, av.ssa, nir_imm_intN_t(&b_, 0x8000, 16)) : nir_fneg(&b_, av.ssa);
+                     vals[inst.value_id] = std::move(res);
+                     return true;
+                 }
+@@ -8380,6 +8567,7 @@ private:
+                 }
+                 if (!lv.ssa || !rv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Cmp missing SSA operand");
+                 nir_def *a = lv.ssa, *c = rv.ssa;
++                if (is_bfloat(lv.type_id) || is_bfloat(rv.type_id)) { a = bfloat_to_float(a); c = bfloat_to_float(c); }
+                 const uint32_t nc = a->num_components;
+                 switch (inst.opcode) {
+                     case 0:  res.ssa = nir_imm_zero(&b_, nc, 1); break;
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index be696b7..eb48f24 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -2434,6 +2434,10 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
+                     }
+                 }
+             }
++#ifdef NM_AIR_HAS_MESA
++            // The position as a fragment input: at the rasteriser's corners (TEX0) and of the first vertex (TEX1), for [[barycentric_coord]].
++            if (in.slot == VARYING_SLOT_TEX0 || in.slot == VARYING_SLOT_TEX1) vs_reg = vs->vs_pos_regid;
++#endif
+             // B2-P0.5 / v8: Never fall back to numeric slot or silently link an unmatched explicit user(...)/generated(...) varying!
+             if ((has_user_tag || has_gen_tag) && (vs_reg & 0xFFu) == NM_AIR_INVALID_REGID) {
+                 return NM_AIR_ERR_UNSUPPORTED_INTRINSIC;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 15fb345..9a6c818 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -893,6 +893,15 @@ static inline BOOL nm_v2_disable_bindless_skip(void) {
+     return sDisabled;
+ }
+ 
++// interpolate_at_center, _centroid, _offset and _sample always work; NATIVE_METAL_PULL_MODEL=1 also tells programs so (supportsPullModelInterpolation).
++static inline BOOL nm_v2_pull_model(void) {
++    static const BOOL sEnabled = []() {
++        const char *e = getenv("NATIVE_METAL_PULL_MODEL");
++        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++    }();
++    return sEnabled;
++}
++
+ static inline BOOL nm_v2_disable_multi_draw(void) {
+     static const BOOL sDisabled = []() {
+         const char *e = getenv("NATIVE_METAL_DISABLE_MULTI_DRAW");
+@@ -30539,7 +30548,7 @@ - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier
+ - (BOOL)areRasterOrderGroupsSupported { return NO; }
+ - (BOOL)areBarycentricCoordsSupported { return YES; }
+ - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
+-- (BOOL)supportsPullModelInterpolation { return NO; }
++- (BOOL)supportsPullModelInterpolation { return nm_v2_pull_model(); }
+ - (BOOL)supportsDynamicLibraries { return NO; }
+ - (BOOL)supportsRenderDynamicLibraries { return NO; }
+ - (BOOL)supportsRaytracing { return NO; }

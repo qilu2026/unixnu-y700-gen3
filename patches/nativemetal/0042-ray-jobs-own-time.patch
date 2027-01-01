@@ -1,0 +1,153 @@
+SPDX-License-Identifier: MIT
+Written for this driver
+
+The time of a job of a ray dispatch included what it waited for the work of others; now it does not, so foreign work no longer makes the jobs
+small. What each part of the grid cost is remembered for the next dispatch: a job that grew over cheap rays stops before the dear ones. The line of
+NATIVE_METAL_RAY_LOG says how long a job waited for others at most.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index df7e42c..6c51a20 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -49,6 +49,7 @@
+ 
+ #include "InlineWaiters.h"
+ #include "RayApps.h"
++#include "RayPartSize.h"
+ #include "NativeMetalV2FFI.h"
+ #include "native_metal/command_batch.h"
+ #include "native_metal/resource_contract.h"
+@@ -9195,6 +9196,7 @@ @interface NMV2ComputePipelineState : NMV2Object <MTLComputePipelineState> {
+     BOOL _isTpgSpecialized;
+     BOOL _inParts;                    // traces rays (RayTracing.inc): large dispatches run as several jobs
+     std::atomic<float> _rayWorstNs;   // the most a thread has cost in one of them
++    nm_ray_parts::Places _rayPlaces; // what the parts of its last dispatch cost
+     std::atomic<uint32_t> _rayFirst;  // threads in the first of them, once a dispatch was measured; 0: never
+ }
+ @property(readonly, nullable) NSString *label;
+diff --git a/objc/NativeAdrenoMetalV2/RayPartSize.h b/objc/NativeAdrenoMetalV2/RayPartSize.h
+index cab157a..a4e1025 100644
+--- a/objc/NativeAdrenoMetalV2/RayPartSize.h
++++ b/objc/NativeAdrenoMetalV2/RayPartSize.h
+@@ -6,6 +6,7 @@
+ // size therefore goes down only when the jobs are much too long.
+ #pragma once
+ #include <algorithm>
++#include <atomic>
+ #include <cstdint>
+ 
+ namespace nm_ray_parts {
+@@ -31,4 +32,41 @@ inline uint64_t next_size(uint64_t size, uint64_t ran, double took, float worst,
+     if (worst > 0.0f) next = std::min(next, kWorstNs / static_cast<double>(worst));
+     return static_cast<uint64_t>(std::max(next, static_cast<double>(kFewestThreads)));
+ }
++
++// What the parts of a dispatch cost the last time the same pipeline ran over a grid of this size, in ns per thread: a job that grew over the sky
++// must not run far into the ground. Never makes a job smaller than what fills the chip, so nothing takes longer because of it.
++struct Places {
++    static constexpr uint64_t kCount = 128u;
++    static constexpr double kPlannedNs = 16e6; // what a job may take by what is remembered
++    std::atomic<uint64_t> total{0u};
++    std::atomic<float> cost[kCount] = {};
++
++    uint64_t limit(uint64_t at, uint64_t all, uint64_t next) const {
++        if (next <= kFullThreads || !all || total.load(std::memory_order_relaxed) != all) return next;
++        double left = kPlannedNs;
++        uint64_t threads = 0u;
++        for (uint64_t i = at * kCount / all; i < kCount && threads < next; ++i) {
++            const uint64_t end = ((i + 1u) * all + kCount - 1u) / kCount, here = end > at + threads ? end - at - threads : 0u;
++            const double each = cost[i].load(std::memory_order_relaxed);
++            if (each * static_cast<double>(here) > left) {
++                threads += static_cast<uint64_t>(left / each);
++                break;
++            }
++            left -= each * static_cast<double>(here);
++            threads += here;
++        }
++        return std::max(std::min(threads, next), kFullThreads);
++    }
++    void ran(uint64_t at, uint64_t all, uint64_t threads, double took) {
++        if (!all || !threads) return;
++        const float each = static_cast<float>(took / static_cast<double>(std::max(threads, kFullThreads)));
++        const uint64_t from = at * kCount / all, to = std::min((at + threads - 1u) * kCount / all, kCount - 1u);
++        for (uint64_t i = from; i <= to; ++i) {
++            // Several jobs in one place: the dearest counts. The first one in a place forgets what was there.
++            const bool begins = i > from || at == 0u || (at - 1u) * kCount / all != i;
++            cost[i].store(begins ? each : std::max(cost[i].load(std::memory_order_relaxed), each), std::memory_order_relaxed);
++        }
++        if (at + threads >= all) total.store(all, std::memory_order_relaxed);
++    }
++};
+ } // namespace nm_ray_parts
+diff --git a/objc/NativeAdrenoMetalV2/RayParts.inc b/objc/NativeAdrenoMetalV2/RayParts.inc
+index 9be59d2..51fce57 100644
+--- a/objc/NativeAdrenoMetalV2/RayParts.inc
++++ b/objc/NativeAdrenoMetalV2/RayParts.inc
+@@ -7,7 +7,7 @@
+ // the limit, so that a job may turn out many times dearer than the one before. A pipeline whose first jobs took much longer than the aim
+ // starts with smaller ones from the next dispatch on, until they are cheap again. One that was never measured starts with a quarter, too: whether
+ // the walk goes by the instruction or in software is only known by the time it takes.
+-// Smaller jobs than fill the chip gain nothing: RayPartSize.h.
++// Smaller jobs than fill the chip gain nothing: RayPartSize.h. What a job waits for the work of others is not its own time, and does not count.
+ #include "RayPartSize.h"
+ static constexpr double kNMV2RayAimNs = nm_ray_parts::kAimNs; // for RayRender.inc, too
+ 
+@@ -113,6 +113,10 @@ static int32_t nm_v2_ray_parts_run(NMV2RayParts *p, NMV2DeviceState *st, uint64_
+     uint64_t at[3] = {0u, 0u, 0u}, size = first, jobs = 0u, largest = 0u;
+     const bool known = p->_measured->_rayFirst.load(std::memory_order_relaxed) != 0u;
+     if (fixed == 0u && !known) size = std::min(size, nm_ray_parts::kUnknownThreads);
++    const uint64_t all = groups[0] * groups[1] * groups[2] * groupThreads;
++    uint64_t done = 0u;
++    double waited = 0; // the longest a job had to wait for the work of others, or for a restart of the GPU after their work hung
++    if (!fixed) size = p->_measured->_rayPlaces.limit(0u, all, size);
+     double longest = 0, sum = 0, dear = 0; // dear: the most a thread cost in a job that took clearly too long
+     while (at[2] < groups[2]) {
+         // In the order of the grid: the rest of a row, or whole rows, or whole layers.
+@@ -129,7 +133,13 @@ static int32_t nm_v2_ray_parts_run(NMV2RayParts *p, NMV2DeviceState *st, uint64_
+         const uint64_t start = nm_v2_uptime_ns();
+         if (rc == NM_V2_OK) rc = [st _commitBatchWithDirectLease:leaseId batch:batch outFence:outFence outFaulted:outFaulted];
+         const bool submitted = rc == NM_V2_OK && !*outFaulted;
+-        if (submitted) rc = nm_v2_wait_fence(st->_dev, *outFence, timeoutNs);
++        // The numbers of the fences go up over all programs, so with the one before this job begins. Its answer does not matter here.
++        uint64_t began = start;
++        if (submitted && *outFence > 1u) {
++            (void)nm_v2_wait_fence(st->_dev, *outFence - 1u, timeoutNs);
++            began = nm_v2_uptime_ns();
++        }
++        if (submitted) rc = nm_v2_wait_fence(st->_dev, *outFence, timeoutNs - std::min(timeoutNs, began - start));
+         nm_v2_batch_destroy(batch);
+         if (submitted && rc != NM_V2_OK) {
+             nm_v2_ray_lost();
+@@ -137,7 +147,8 @@ static int32_t nm_v2_ray_parts_run(NMV2RayParts *p, NMV2DeviceState *st, uint64_
+         }
+         if (rc != NM_V2_OK || *outFaulted) return rc;
+ 
+-        const double took = (double)(nm_v2_uptime_ns() - start);
++        const double took = (double)(nm_v2_uptime_ns() - began);
++        waited = std::max(waited, (double)(began - start));
+         const uint64_t ran = count[0] * count[1] * count[2] * groupThreads;
+         const double each = took / (double)ran;
+         ++jobs;
+@@ -150,7 +161,10 @@ static int32_t nm_v2_ray_parts_run(NMV2RayParts *p, NMV2DeviceState *st, uint64_
+             if (ran >= nm_ray_parts::kFirstThreads) w = std::max(w, (float)each); // in a smaller job the start and the end would count
+             worst.store(w, std::memory_order_relaxed);
+             size = nm_ray_parts::next_size(size, ran, took, w, known);
++            p->_measured->_rayPlaces.ran(done, all, ran, took);
++            size = p->_measured->_rayPlaces.limit(done + ran, all, size);
+         }
++        done += ran;
+         at[0] += count[0];
+         if (at[0] >= groups[0]) {
+             at[0] = 0u;
+@@ -171,9 +185,9 @@ static int32_t nm_v2_ray_parts_run(NMV2RayParts *p, NMV2DeviceState *st, uint64_
+     while (longest > before_ && !sNMV2RayLongestNs.compare_exchange_weak(before_, longest, std::memory_order_relaxed)) {}
+     static const bool log = getenv("NATIVE_METAL_RAY_LOG") != nullptr;
+     if (log) {
+-        fprintf(stderr, "ray parts: %llu x %llu x %llu groups of %llu threads, %llu jobs, the largest %llu threads, the longest %.2f ms, all %.2f ms\n",
++        fprintf(stderr, "ray parts: %llu x %llu x %llu groups of %llu threads, %llu jobs, the largest %llu threads, the longest %.2f ms, all %.2f ms, waited for others at most %.2f ms, fences up to %llu\n",
+                 (unsigned long long)groups[0], (unsigned long long)groups[1], (unsigned long long)groups[2], (unsigned long long)groupThreads,
+-                (unsigned long long)jobs, (unsigned long long)largest, longest * 1e-6, sum * 1e-6);
++                (unsigned long long)jobs, (unsigned long long)largest, longest * 1e-6, sum * 1e-6, waited * 1e-6, (unsigned long long)*outFence);
+     }
+     return NM_V2_OK;
+ }

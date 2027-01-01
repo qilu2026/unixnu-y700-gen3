@@ -26,7 +26,8 @@ def plan(root, flat, group):
     if group in ("all", "kernel"):
         yield unix, pins["unixnu"]["commit"], [
             patches / "unixnu" / (name + ".patch") for name in
-            ("usb-power-and-user-ports", "memory-9gib", "mesa-upper-bound", "kernel-file-names", "nvram-room")]
+            ("usb-power-and-user-ports", "memory-9gib", "mesa-upper-bound",
+             "rust-pac-rewrite-jump-tables", "kernel-file-names", "nvram-room")]
         for name in ("GopFramebuffer", "ArmCpu", "ArmDTPlatform", "AppleKeyStoreState", "Adreno740"):
             path = "drivers/" + name
             pin = aks if name == "AppleKeyStoreState" else git(unix, "rev-parse", "HEAD:" + path)
@@ -63,7 +64,10 @@ def main():
     if args.apply:
         for repo, _, files in sets:
             for path in files:
-                git(repo, "apply", str(path))
+                if repo.name == "NativeMetal":
+                    git(repo, "apply", "--index", str(path))
+                else:
+                    git(repo, "apply", str(path))
     print(f"{total} patches {'applied' if args.apply else 'checked against pinned sources'}")
 
 

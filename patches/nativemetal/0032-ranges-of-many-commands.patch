@@ -1,0 +1,214 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Packet formats from Mesa 26.2.0-devel (85fda3b; adreno_pm4.xml, crashdec-prefetch.c; MIT). Needs 0030.
+
+A range from a buffer was limited to indirect command buffers of 32768 commands, and every command had a condition in the pass: 18 words each,
+for every call. Now the command processor calculates address and length once, in the header of the indirect command buffer, and jumps to the
+commands, 16384 at a time: 177 words up to 16384 commands, 366 for 50000, 888 for 200000. Whatever the range says, nothing outside the commands
+is run. Up to 16 commands stay as they were. The limit is now 33554432.
+NATIVE_METAL_SLOTS_TRY=8, for looking for faults, goes back to a condition for every command (32768 at most).
+
+diff --git a/cpp/air-to-nir/src/draw_slots.h b/cpp/air-to-nir/src/draw_slots.h
+index 250d7e3..d81e822 100644
+--- a/cpp/air-to-nir/src/draw_slots.h
++++ b/cpp/air-to-nir/src/draw_slots.h
+@@ -17,7 +17,20 @@ constexpr uint32_t kOneAt = 4u;             //   uint: 1
+ constexpr uint32_t kRangeAt = 16u;          //   uint[4]: the command processor's, when a range is read from a buffer
+ constexpr uint32_t kSlotWords = 32u, kSlotBytes = kSlotWords * 4u;
+ constexpr uint32_t kSlotsPerCall = 16384u;  // CP_INDIRECT_BUFFER counts words in 20 bits
+-constexpr uint32_t kMaxRangedCommands = 32768u; // with a range from a buffer every command has a condition of its own
++constexpr uint32_t kFewRanged = 16u;        // up to here, with a range from a buffer, every command has a condition of its own
++constexpr uint32_t kMaxRangedCommands = 1u << 25; // beyond, the command processor calculates the place of the first and the length: in 32 bits
++
++// Where it does so, in the header. First what it runs then: a jump to the slots, whose address and length are the result.
++constexpr uint32_t kJumpAt = 64u;           //   uint[5]: nothing, CP_INDIRECT_BUFFER_CHAIN, address (at a multiple of 8), words
++constexpr uint32_t kJumpWords = 5u;
++constexpr uint32_t kPairAt = 88u;           //   uint[2]: location, length; later times 32
++constexpr uint32_t kOffsetAt = 96u;         //   uint64: bytes to the first slot
++constexpr uint32_t kStepAt = 104u;          //   uint64: bytes of one call
++constexpr uint32_t kBaseAt = 112u;          //   uint64: address of slot 0
++constexpr uint32_t kTotalAt = 120u;         //   uint: number of commands
++constexpr uint32_t kCallWordsAt = 124u;     //   uint: words of one call
++constexpr uint32_t kSpareAt = 128u;         //   uint: what is left behind the range, less than nothing if it ends too late
++constexpr uint32_t kLeftAt = 132u;          //   uint: minus the words still to run
+ 
+ // Base vertex and base instance are constants of the vertex shader from this vec4 on. ir3 always puts them there (ir3_alloc_driver_params:
+ // first of all, not at 0, aligned to 4), and NM_AIR_FLAG_DRAW_SLOTS keeps the place free in shaders that do not use them.
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 5202279..be4ac77 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -582,6 +582,7 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type,
+                                           uint32_t custom_restart_index = 0,
+                                           bool emit_prim_restart = true);
+ // Commands that a shader has put into an indirect command buffer (cpp/air-to-nir/src/draw_slots.h).
++uint32_t draw_slots_dwords(uint32_t count, bool ranged); // at most
+ NmEmitStatus emit_draw_slots(IbWriter &writer, uint64_t slots_va, uint32_t count, uint64_t range_va, uint64_t header_va, bool sync);
+ NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
+                                            uint64_t indirect_va, uint32_t draw_count,
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index c2dfcc6..694fdaf 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -971,7 +971,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     const auto slots_dwords = [](const NmCommandRecord &c) -> uint32_t {
+         if ((c.inline_args[2] >> 32) == 0ULL) return 0u;
+         const uint32_t count = static_cast<uint32_t>(c.inline_args[1] >> 32);
+-        return c.inline_args[3] == 0ULL ? 32u + 4u * (count / 16384u + 1u) : 96u + 18u * std::min(count, 32768u);
++        return draw_slots_dwords(count, c.inline_args[3] != 0ULL);
+     };
+     auto estimate_inner_cmd_dwords = [&](uint32_t idx) -> uint32_t {
+         const auto &c = commands[idx];
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index a5104e0..6f666cf 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -4018,15 +4018,94 @@ static_assert(draw_slots::packet(CP_NOP, 0u) == draw_slots::kSkipOne);
+ static_assert(draw_slots::primitive(0u) == DI_PT_POINTLIST && draw_slots::primitive(1u) == DI_PT_LINELIST && draw_slots::primitive(2u) == DI_PT_LINESTRIP &&
+               draw_slots::primitive(3u) == DI_PT_TRILIST && draw_slots::primitive(4u) == DI_PT_TRISTRIP);
+ 
++// For looking for faults only. 1: flush and wait before every call, also if nothing seems to have been written; 2: a draw without instances
++// before it, so that waiting draw states are loaded at this level; 4: the draws are not subject to the visibility stream; 8: a condition for
++// every command, also for many (32768 at most).
++static int slots_attempt() {
++    static const int attempt = [] { const char *e = getenv("NATIVE_METAL_SLOTS_TRY"); return e ? atoi(e) : 0; }();
++    return attempt;
++}
++static bool condition_for_each(uint32_t count) { return count <= draw_slots::kFewRanged || ((slots_attempt() & 8) && count <= 32768u); }
++
++uint32_t draw_slots_dwords(uint32_t count, bool ranged) {
++    const uint32_t calls = count / draw_slots::kSlotsPerCall + 1u;
++    if (!ranged) return 32u + 4u * calls;
++    return condition_for_each(count) ? 96u + 18u * count : 256u + 64u * calls;
++}
++
++// Runs the slots of {location, length} at range_va, of `count`: the command processor calculates address and length of the calls in the header.
++// Nothing outside the slots is ever run, whatever the range says. The cost does not depend on the number of commands, but for one more round
++// for every kSlotsPerCall.
++// The call goes to a jump in the header (CP_INDIRECT_BUFFER_CHAIN stays at the same level; a third level exists from A8XX on). Between two calls
++// there are always other packets: calls next to each other are fetched ahead (crashdec-prefetch.c), before the jump has been written.
++static NmEmitStatus emit_calculated_calls(IbWriter &writer, uint64_t slots_va, uint32_t count, uint64_t range_va, uint64_t header_va) {
++    namespace ds = draw_slots;
++    constexpr uint32_t kCallWords = ds::kSlotsPerCall * ds::kSlotWords;
++    static_assert(kCallWords < (1u << 20) && ds::kMaxRangedCommands <= (1u << 25));
++    const auto lo = [](uint64_t v) { return static_cast<uint32_t>(v); };
++    const auto hi = [](uint64_t v) { return static_cast<uint32_t>(v >> 32); };
++    NmEmitStatus st = NM_EMIT_OK;
++    const auto put = [&](enum adreno_pm4_type3_packets op, std::initializer_list<uint32_t> words) {
++        if (st == NM_EMIT_OK) st = writer.emit_pkt7(op, words.begin(), static_cast<uint32_t>(words.size()));
++    };
++    const uint64_t jump = header_va + ds::kJumpAt, address = jump + 8u, words = jump + 16u, location = header_va + ds::kPairAt, length = location + 4u,
++                   offset = header_va + ds::kOffsetAt, step = header_va + ds::kStepAt, base = header_va + ds::kBaseAt, total = header_va + ds::kTotalAt,
++                   call_words = header_va + ds::kCallWordsAt, spare = header_va + ds::kSpareAt, left = header_va + ds::kLeftAt, one = header_va + ds::kOneAt;
++    const auto copy = [&](uint64_t dst, uint64_t a, bool minus = false) {
++        put(CP_MEM_TO_MEM, {lo(CP_MEM_TO_MEM_0(.neg_a = minus, .wait_for_mem_writes = true).value), lo(dst), hi(dst), lo(a), hi(a)});
++    };
++    const auto add = [&](uint64_t dst, uint64_t a, uint64_t b, bool minus_b = false, bool wide = false) {
++        put(CP_MEM_TO_MEM, {lo(CP_MEM_TO_MEM_0(.neg_b = minus_b, ._double = wide, .wait_for_mem_writes = true).value), lo(dst), hi(dst), lo(a), hi(a), lo(b), hi(b)});
++    };
++    const auto settle = [&] { put(CP_WAIT_MEM_WRITES, {}); put(CP_WAIT_FOR_ME, {}); }; // conditions and calls read ahead of the calculations
++    // Runs the next `n` words if reference - value, with wraparound, is not negative. Equal numbers give the same result either way below.
++    const auto only_if = [&](uint64_t value, uint32_t reference, uint32_t n) { put(CP_COND_EXEC, {lo(one), hi(one), lo(value), hi(value), reference, n}); };
++    constexpr uint32_t kCond = 7u, kCopy = 6u, kAdd = 8u, kCall = 4u;
++
++    put(CP_MEM_WRITE, {lo(jump), hi(jump), ds::kSkipOne, ds::packet(CP_INDIRECT_BUFFER_CHAIN, 3u), lo(slots_va), hi(slots_va), 0u, 0u, count, count, 0u, 0u,
++                       ds::kSlotsPerCall * ds::kSlotBytes, 0u, lo(slots_va), hi(slots_va), count, kCallWords});
++    settle();
++    // Each at most `count`: numbers from 2^31 on would look small to the second condition alone.
++    for (uint32_t i = 0; i < 2u; ++i) {
++        only_if(range_va + 4u * i, 0x7fffffffu, kCond + kCopy);
++        only_if(range_va + 4u * i, count, kCopy);
++        copy(location + 4u * i, range_va + 4u * i);
++    }
++    put(CP_MEM_TO_MEM, {lo(CP_MEM_TO_MEM_0(.neg_b = true, .neg_c = true, .wait_for_mem_writes = true).value), lo(spare), hi(spare), lo(total), hi(total), lo(location), hi(location), lo(length), hi(length)});
++    settle();
++    only_if(spare, 0u, kAdd);
++    add(length, total, location, true);
++    for (uint32_t i = 0; i < 5u; ++i) add(location, location, location, false, true); // both numbers at once, times 32
++    add(offset, location, location);
++    add(offset, offset, offset);
++    add(address, base, offset, false, true);
++    copy(left, length, true);
++    for (uint32_t done = 0; done < count; done += ds::kSlotsPerCall) {
++        copy(words, length);
++        settle();
++        if (count > ds::kSlotsPerCall) {
++            only_if(left, 0u - kCallWords, kCopy);
++            copy(words, call_words);
++            settle();
++        }
++        only_if(left, 0u - ds::kSlotWords / 2u, kCall); // anything left
++        put(CP_INDIRECT_BUFFER, {lo(jump), hi(jump), ds::kJumpWords});
++        if (count - done > ds::kSlotsPerCall) {
++            add(address, address, step, false, true);
++            add(length, length, call_words, true);
++            add(left, left, call_words);
++        }
++    }
++    return st;
++}
++
+ // Runs `count` slots of an indirect command buffer that a shader has written (draw_slots.h). In a pass that draws straight into memory only:
+ // this is a call from the first level, and Mesa knows no second one. With `range_va`, {location, length} there says which of them count.
+ NmEmitStatus emit_draw_slots(IbWriter &writer, uint64_t slots_va, uint32_t count, uint64_t range_va, uint64_t header_va, bool sync) {
+     namespace ds = draw_slots;
+     if (slots_va == 0 || (slots_va & 15u) != 0 || count == 0 || (range_va != 0 && (header_va == 0 || (range_va & 3u) != 0 || count > ds::kMaxRangedCommands))) return NM_EMIT_ERR_INVALID_ARGUMENT;
+     NmEmitStatus st = NM_EMIT_OK;
+-    // For looking for faults only. 1: flush and wait before every call, also if nothing seems to have been written; 2: a draw without instances
+-    // before it, so that waiting draw states are loaded at this level; 4: the draws are not subject to the visibility stream.
+-    static const int attempt = [] { const char *e = getenv("NATIVE_METAL_SLOTS_TRY"); return e ? atoi(e) : 0; }();
++    const int attempt = slots_attempt();
+     if (attempt & 1) writer.mark_dirty(IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH | IbWriter::NM_DIRTY_BLIT_CACHE | IbWriter::NM_DIRTY_IMAGE_WRITE);
+     if (attempt & 2) {
+         const uint32_t none[3] = {ds::kDrawAuto | ds::primitive(3u), 0u, 3u};
+@@ -4053,6 +4132,7 @@ NmEmitStatus emit_draw_slots(IbWriter &writer, uint64_t slots_va, uint32_t count
+         }
+         return NM_EMIT_OK;
+     }
++    if (!condition_for_each(count)) return emit_calculated_calls(writer, slots_va, count, range_va, header_va);
+     // CP_COND_EXEC compares (reference - value) with wraparound. Command k counts if 2k+1 is ahead of 2*location and -(2k+1) ahead of
+     // -2*(location+length). Odd against even: whether equal numbers count, on which Mesa's two descriptions differ, does not matter.
+     const uint64_t from = header_va + ds::kRangeAt, to = from + 4u, sum = from + 8u, one = header_va + ds::kOneAt;
+diff --git a/objc/NativeAdrenoMetalV2/IndirectCommands.inc b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+index a4b8eb5..07e3e40 100644
+--- a/objc/NativeAdrenoMetalV2/IndirectCommands.inc
++++ b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+@@ -57,6 +57,7 @@ struct NMV2IndirectSlot {
+     NMV2Lock _lock;
+     MTLIndirectCommandBufferDescriptor *_descriptor;
+     std::vector<std::unique_ptr<NMV2IndirectSlot>> _slots; // empty until first used
++    BOOL _used; // one of them has been
+     uint64_t _now;
+     uint32_t *_memory; // of a render command buffer: draw_slots.h
+     BOOL _handed;      // a shader may have its address: what lies in _memory counts
+@@ -108,7 +109,7 @@ static void nm_v2_indirect_put(NMV2IndirectContents *c, NSUInteger index) {
+ template <typename Change> static void nm_v2_indirect_change(NMV2IndirectContents *c, NSUInteger index, Change change) {
+     NMV2_LOCK_RAW(c->_lock) {
+         std::unique_ptr<NMV2IndirectSlot> &slot = c->_slots[index];
+-        if (!slot) slot.reset(new NMV2IndirectSlot());
++        if (!slot) slot.reset(new NMV2IndirectSlot()), c->_used = YES;
+         nm_v2_indirect_touch(c, *slot, nil);
+         change(slot->command);
+         if (c->_handed) nm_v2_indirect_put(c, index);
+@@ -386,11 +387,11 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+     } else if (!_pipeline->_hasExt2 || _pipeline->_ext2.vs_driver_param_dwords == 0u || _pipeline->_ext2.vs_driver_param_offset_vec4 != nm::draw_slots::kBasesVec4) {
+         problem = @"the pipeline has no place for the base vertex of indirect commands";
+     } else if (from && range.length > nm::draw_slots::kMaxRangedCommands) {
+-        problem = @"a range from a buffer, for an indirect command buffer of more than 32768 commands: not supported";
++        problem = @"a range from a buffer, for an indirect command buffer of more than 33554432 commands: not supported";
+     }
+     if (!problem) {
+         NMV2_LOCK_RAW(c->_lock) {
+-            for (NSUInteger at = range.location; at < NSMaxRange(range) && !problem; ++at) {
++            for (NSUInteger at = range.location; c->_used && at < NSMaxRange(range) && !problem; ++at) {
+                 const NMV2IndirectSlot *slot = c->_slots[at].get();
+                 if (slot && !nm_v2_indirect_is_plain(slot->command)) problem = nm_v2_indirect_what(at, slot->command.problem ?: @"has a pipeline, buffers or states of its own, in a command buffer that a shader may write or with a range from a buffer: not supported");
+             }
+@@ -650,7 +651,7 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+     NMV2_LOCK_RAW(to->_lock) {
+         for (NSUInteger i = 0; i < target.length; ++i) {
+             std::unique_ptr<NMV2IndirectSlot> &slot = to->_slots[target.location + i];
+-            if (!slot) slot.reset(new NMV2IndirectSlot());
++            if (!slot) slot.reset(new NMV2IndirectSlot()), to->_used = YES;
+             std::swap(slot->command, commands[i]); // the old one is released after the lock
+             nm_v2_indirect_touch(to, *slot, _cmdBuf);
+         }

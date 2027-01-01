@@ -1,0 +1,411 @@
+SPDX-License-Identifier: MIT
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 6d2a6b4..a35d6f5 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -5403,6 +5403,7 @@ private:
+             return true;
+         }
+         if (v.is_ptr && can_materialize_buffer_va(v.ptr)) out.ssa = materialize_buffer_va(v.ptr);
++        if (out.ssa && v.is_ptr && v.ptr.null_tex_cond) out.ssa = nir_bcsel(&b_, v.ptr.null_tex_cond, nir_imm_int64(&b_, 0), out.ssa); // chosen between one and none
+         if (!out.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "acceleration structure or function table whose address is not known");
+         return true;
+     }
+@@ -5444,7 +5445,8 @@ private:
+         const bool size = starts_with(name, "air.get_size_intersection_function_table") || starts_with(name, "air.get_size_visible_function_table");
+         const bool get = starts_with(name, "air.get_buffer_intersection_function_table");
+         const bool set = starts_with(name, "air.set_buffer_intersection_function_table");
+-        if (name == "air.get_null_intersection_function_table" || name == "air.get_null_visible_function_table") {
++        if (name == "air.get_null_intersection_function_table" || name == "air.get_null_visible_function_table" ||
++            name == "air.get_null_primitive_acceleration_structure" || name == "air.get_null_instance_acceleration_structure") {
+             handled = true;
+             out.is_ptr = true;
+             out.ptr.kind = PtrKind::Invalid;
+diff --git a/cpp/ray/HARDWARE.md b/cpp/ray/HARDWARE.md
+index 599adbb..e149e7d 100644
+--- a/cpp/ray/HARDWARE.md
++++ b/cpp/ray/HARDWARE.md
+@@ -6,7 +6,7 @@ that loop asks the instruction where a structure has nodes for it, and goes on i
+ 
+ ## Switch
+ 
+-`NATIVE_METAL_RAY_TRACING=1` is needed first, as for all ray tracing here. Then `NATIVE_METAL_RAY_HARDWARE`:
++Ray tracing itself has to be on first: for an app on the user's list, or with `NATIVE_METAL_RAY_TRACING=1` (`RayApps.h`). Then `NATIVE_METAL_RAY_HARDWARE`:
+ 
+ - not set, or `2`: boxes by the instruction, triangles in software. About as fast as `1`, with much less memory, and rays on an outer edge are
+   decided as in software.
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0c224ca..15fb345 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -48,6 +48,7 @@
+ #include <vector>
+ 
+ #include "InlineWaiters.h"
++#include "RayApps.h"
+ #include "NativeMetalV2FFI.h"
+ #include "native_metal/command_batch.h"
+ #include "native_metal/resource_contract.h"
+@@ -8377,7 +8378,7 @@ @interface NMV2Buffer : NMV2Object <MTLBuffer> {
+ @property(copy, nullable) NSString *label;
+ @end
+ 
+-// Ray tracing in software (RayTracing.inc), only in processes started with NATIVE_METAL_RAY_TRACING=1.
++// Ray tracing (RayTracing.inc), only in the apps the user chose and in processes started with NATIVE_METAL_RAY_TRACING=1 (RayApps.h).
+ @interface NMV2AccelerationStructure : NMV2Buffer <MTLAccelerationStructure>
+ @end
+ @interface NMV2FunctionTable : NMV2Buffer // RayTables.inc
+@@ -8393,12 +8394,15 @@ @interface NMV2IntersectionFunctionTable : NMV2FunctionTable <MTLIntersectionFun
+ static MTLResourceUsage nm_v2_ray_inside_usage(id<MTLResource> resource);
+ static id<MTLBuffer> nm_v2_ray_trouble(id<MTLDevice> device);
+ static NSError *nm_v2_ray_take_trouble(id<MTLDevice> device);
++// Ray jobs of this process that did not end by themselves: the kernel stops one after about a second, and the screen stands still for that long.
++// An app that goes on with such jobs would stop it again and again, so after a few it gets errors instead of rays until it is started again.
++static constexpr uint32_t kNMV2RayMostLost = 3u;
++static std::atomic<uint32_t> sNMV2RayLost{0u};
++static NSError *nm_v2_ray_given_up(void); // nil: rays may be traced
++static void nm_v2_ray_lost(void);
+ static std::atomic<bool> sNMV2RayRender{false}; // a render pipeline that traces rays was made in this process
+ static BOOL nm_v2_ray_tracing_enabled(void) {
+-    static const BOOL on = []() {
+-        const char *e = getenv("NATIVE_METAL_RAY_TRACING");
+-        return (e && strcmp(e, "1") == 0) ? YES : NO;
+-    }();
++    static const BOOL on = nm_ray_wanted_here() ? YES : NO; // first asked when the class of the devices is made
+     return on;
+ }
+ static BOOL nm_v2_ray_hardware_enabled(id<MTLDevice> device); // kernels ask the chip's instruction where a structure has nodes for it (cpp/ray/HARDWARE.md)
+@@ -10018,6 +10022,9 @@ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+     uint64_t _rayThreadsInBatch; // threads that trace rays in the unsealed batch
+     uint64_t _rayBuildInBatch;   // work of building structures in it (kNMRayJobWork)
+     BOOL _tracesRays;            // so what they left word of is looked at in the end (nm_v2_ray_take_trouble)
++    BOOL _rayAlone;              // the render pass being encoded is a job of its own, looked at when it has run
++    BOOL _rayTogether;           // some rays share a job with other work: only looked at in the end
++    NSError *_rayTrouble;        // what the jobs of their own left word of
+     NSMutableArray *_rayBuilt;   // acceleration structures built in it
+     BOOL _rayStrip;              // the next render encoder is the real one, for a strip (RayRender.inc)
+     BOOL _raySysmem;             // and draws straight into memory
+@@ -20728,8 +20735,14 @@ - (void)_completeWithWaitCode:(int32_t)wrc
+                         committedDirectWriteId:committedDirectWriteId];
+     }
+ 
++    if (_rayTogether && wrc == NM_V2_ERR_FAULT) nm_v2_ray_lost();
+     if (_tracesRays && wrc == NM_V2_OK) {
+-        if (NSError *trouble = nm_v2_ray_take_trouble(_device)) {
++        NSError *trouble = nil;
++        NMV2_LOCK(self) {
++            trouble = _rayTrouble;
++        }
++        if (!trouble && _rayTogether) trouble = nm_v2_ray_take_trouble(_device);
++        if (trouble) {
+             wrc = (int32_t)trouble.code;
+             NMV2_LOCK(self) {
+                 if (!_error) _error = trouble;
+@@ -21138,11 +21151,24 @@ - (void)_executeCommitOnSubmitQueue {
+                     BOOL segPreFault = NO;
+                     int32_t crc = NM_V2_OK;
+                     uint64_t stripStart = 0ULL;
++                    if (seg->_rayParts || seg->_rayPass) {
++                        if (NSError *stopped = nm_v2_ray_given_up()) { // encoded before that was known
++                            crc = (int32_t)stopped.code;
++                            NMV2_LOCK(self) {
++                                if (!_error) _error = stopped;
++                            }
++                        }
++                    }
+                     if (seg->_rayParts || seg->_rayPass || seg->_paced) { // each of these jobs has the whole time to itself
+                         if (longWorkStart == 0.0) longWorkStart = nm_v2_uptime_sec();
+-                        if (seg->_rayPass && lastAsyncSegFence != 0ULL) crc = nm_v2_wait_fence(st->_dev, lastAsyncSegFence, waitBudgetNs);
+-                        if (!seg->_rayParts && pacedFences[0] != 0ULL) crc = nm_v2_wait_fence(st->_dev, pacedFences[0], waitBudgetNs);
+-                        if (seg->_rayParts) crc = nm_v2_ray_parts_run(seg->_rayParts, st, segLeaseId, lastAsyncSegFence, waitBudgetNs, &segFence, &segPreFault);
++                        if (crc == NM_V2_OK && seg->_rayPass && lastAsyncSegFence != 0ULL) crc = nm_v2_wait_fence(st->_dev, lastAsyncSegFence, waitBudgetNs);
++                        if (crc == NM_V2_OK && !seg->_rayParts && pacedFences[0] != 0ULL) crc = nm_v2_wait_fence(st->_dev, pacedFences[0], waitBudgetNs);
++                        if (crc == NM_V2_OK && seg->_rayParts) crc = nm_v2_ray_parts_run(seg->_rayParts, st, segLeaseId, lastAsyncSegFence, waitBudgetNs, &segFence, &segPreFault);
++                        if (seg->_rayParts && crc != NM_V2_OK && !segPreFault) {
++                            NMV2_LOCK(self) {
++                                if (!_error) _error = nm_make_error(crc, @"a job with rays failed, or was stopped because it took too long");
++                            }
++                        }
+                         const uint64_t now = nm_v2_uptime_ns();
+                         sharedWaitDeadlineNs = (now <= UINT64_MAX - waitBudgetNs) ? (now + waitBudgetNs) : UINT64_MAX;
+                         stripStart = now;
+@@ -21189,9 +21215,17 @@ - (void)_executeCommitOnSubmitQueue {
+                             if (segWaitRc != NM_V2_OK) {
+                                 segRetired = NO;
+                                 allSubmittedFencesRetired = NO;
++                                if (seg->_rayPass) nm_v2_ray_lost();
+                             } else if (seg->_rayPass) {
+                                 nm_v2_ray_strip_done(seg->_rayPass, nm_v2_uptime_ns() - stripStart);
+                             }
++                            if (segRetired && (seg->_rayParts || seg->_rayPass)) { // now, before the next command buffer can leave word
++                                if (NSError *trouble = nm_v2_ray_take_trouble(_device)) {
++                                    NMV2_LOCK(self) {
++                                        if (!_rayTrouble) _rayTrouble = trouble;
++                                    }
++                                }
++                            }
+                         } else if (segFence > lastAsyncSegFence) {
+                             lastAsyncSegFence = segFence;
+                         }
+@@ -26845,6 +26879,13 @@ - (NMV2RayParts *)_rayPartsForGrid:(MTLSize)groups
+              threadsPerThreadgroup:(MTLSize)size
+                             tables:(BOOL)tables
+                             failed:(BOOL *)failed {
++    if (NSError *stopped = nm_v2_ray_given_up()) {
++        *failed = YES;
++        NMV2_LOCK(_cmdBuf) {
++            if (!_cmdBuf->_error) _cmdBuf->_error = stopped;
++        }
++        return nil;
++    }
+     _cmdBuf->_tracesRays = YES;
+     if (!(_pipeline->_reflectFlags & 1u << 9)) sNMV2RayWays.fetch_or(NMV2RayWaySoftware, std::memory_order_relaxed);
+     const uint64_t first = nm_v2_ray_first_job(_pipeline);
+@@ -26853,6 +26894,7 @@ - (NMV2RayParts *)_rayPartsForGrid:(MTLSize)groups
+         if (threads <= (double)first) {
+             if (_cmdBuf->_rayThreadsInBatch != 0ULL && _cmdBuf->_rayThreadsInBatch + (uint64_t)threads > first && ![self _sealRayBatch]) *failed = YES;
+             _cmdBuf->_rayThreadsInBatch += (uint64_t)threads;
++            _cmdBuf->_rayTogether = YES;
+             return nil;
+         }
+     }
+@@ -27981,6 +28023,7 @@ - (BOOL)_flushPendingIndexedDraws {
+ - (void)_useRayResources {
+     if (_pipeline->_vsTracesRays || _pipeline->_fsTracesRays) {
+         _cmdBuf->_tracesRays = YES;
++        if (!_cmdBuf->_rayAlone) _cmdBuf->_rayTogether = YES;
+         sNMV2RayWays.fetch_or(NMV2RayWaySoftware, std::memory_order_relaxed);
+         if (id<MTLBuffer> trouble = nm_v2_ray_trouble(_cmdBuf->_device)) [self useResource:trouble usage:nm_v2_ray_inside_usage(trouble)];
+     }
+diff --git a/objc/NativeAdrenoMetalV2/RayApps.h b/objc/NativeAdrenoMetalV2/RayApps.h
+new file mode 100644
+index 0000000..16d575f
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/RayApps.h
+@@ -0,0 +1,75 @@
++// SPDX-License-Identifier: MIT
++// RayApps.h - who gets ray tracing. NATIVE_METAL_RAY_TRACING decides if it is set: "1" on, anything else off. Otherwise the user's list does,
++// the array of bundle identifiers NativeMetalRayTracingApps in the global preferences (tools/raytracing changes it): sandboxed apps
++// may read those, but not the ones of another program. The list is read once, when the first device is made; a program that cannot be on it
++// returns before that. A change counts from the next start of the app.
++#pragma once
++#import <Foundation/Foundation.h>
++#include <mach-o/dyld.h>
++#include <string>
++#include <string_view>
++#include <strings.h>
++#include <unistd.h>
++
++#define NM_RAY_APPS_KEY CFSTR("NativeMetalRayTracingApps")
++enum NMRayAnswer { NMRayNo, NMRayYes, NMRayAskList };
++
++constexpr bool nm_ray_begins(std::string_view s, std::string_view with) { return s.substr(0, with.size()) == with; }
++// The outermost app that an executable lies in, "/Applications/A.app" for "/Applications/A.app/Contents/Frameworks/B.app/Contents/MacOS/B"; empty: in none.
++constexpr std::string_view nm_ray_outer_app(std::string_view executable) {
++    const size_t at = executable.find(".app/");
++    return at == std::string_view::npos ? std::string_view() : executable.substr(0, at + 4);
++}
++// What can be said without the list. `user`: the effective one. The system's own programs never get ray tracing from the list, nor do the
++// users below 500, such as those of the window server and the login window, nor WebKit's helpers wherever they lie.
++constexpr NMRayAnswer nm_ray_without_list(const char *variable, unsigned user, std::string_view executable) {
++    if (variable) return std::string_view(variable) == "1" ? NMRayYes : NMRayNo;
++    if (user < 500u) return NMRayNo;
++    if (nm_ray_begins(executable, "/System/Volumes/Data/")) executable.remove_prefix(20);
++    for (const std::string_view own : {"/System/", "/usr/", "/bin/", "/sbin/", "/Library/Apple/"})
++        if (nm_ray_begins(executable, own)) return NMRayNo;
++    if (executable.find("/Cryptexes/") != std::string_view::npos || executable.find("/com.apple.WebKit.") != std::string_view::npos) return NMRayNo;
++    return nm_ray_outer_app(executable).empty() ? NMRayNo : NMRayAskList;
++}
++static_assert(nm_ray_without_list("1", 88, "/System/x") == NMRayYes && nm_ray_without_list("0", 501, "/Applications/A.app/Contents/MacOS/A") == NMRayNo);
++static_assert(nm_ray_without_list(nullptr, 501, "/Applications/A.app/Contents/MacOS/A") == NMRayAskList && nm_ray_without_list(nullptr, 88, "/Applications/A.app/Contents/MacOS/A") == NMRayNo);
++
++// `own`: the identifier of the process, `outer`: that of the app it lies in, nil if it cannot be read; `helper`: it lies in an app inside another bundle.
++static inline bool nm_ray_listed(id list, NSString *own, NSString *outer, bool helper) {
++    if ([list isKindOfClass:[NSString class]]) list = @[list];
++    if (![list isKindOfClass:[NSArray class]]) return false;
++    for (NSString *one in (NSArray *)list) {
++        if (![one isKindOfClass:[NSString class]] || !one.length) continue;
++        if ((own && [one caseInsensitiveCompare:own] == NSOrderedSame) || (outer && [one caseInsensitiveCompare:outer] == NSOrderedSame)) return true;
++        if (!outer && helper && own && [own.lowercaseString hasPrefix:[one.lowercaseString stringByAppendingString:@"."]]) return true;
++    }
++    return false;
++}
++static inline id nm_ray_read_list(void) {
++#ifdef NM_V2_HOST_TEST
++    if (const char *e = getenv("NM_HOST_RAY_APPS")) return [@(e) componentsSeparatedByString:@","];
++#endif
++    return CFBridgingRelease(CFPreferencesCopyValue(NM_RAY_APPS_KEY, kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
++}
++static inline bool nm_ray_wanted_here(void) {
++    char path[4096];
++    uint32_t size = sizeof(path);
++    const char *variable = getenv("NATIVE_METAL_RAY_TRACING");
++    if (_NSGetExecutablePath(path, &size) != 0) path[0] = 0;
++    char real[PATH_MAX];
++    const std::string_view executable = path[0] && realpath(path, real) ? real : path;
++    const NMRayAnswer answer = nm_ray_without_list(variable, geteuid(), executable);
++    if (answer != NMRayAskList) return answer == NMRayYes;
++    @autoreleasepool {
++        id list = nm_ray_read_list();
++        if (!list) return false;
++        NSString *own = [NSBundle mainBundle].bundleIdentifier;
++        if ([own.lowercaseString hasPrefix:@"com.apple.webkit."]) return false;
++        if (nm_ray_listed(list, own, nil, false)) return true;
++        const std::string app(nm_ray_outer_app(executable));
++        NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:[NSURL fileURLWithPath:[@(app.c_str()) stringByAppendingString:@"/Contents/Info.plist"]] error:nil];
++        id outer = info[@"CFBundleIdentifier"];
++        NSString *mine = [NSBundle mainBundle].bundlePath;
++        return nm_ray_listed(list, own, [outer isKindOfClass:[NSString class]] ? outer : nil, mine && ![mine isEqualToString:@(app.c_str())]);
++    }
++}
+diff --git a/objc/NativeAdrenoMetalV2/RayBuild.h b/objc/NativeAdrenoMetalV2/RayBuild.h
+index 2f7f476..09ee5dd 100644
+--- a/objc/NativeAdrenoMetalV2/RayBuild.h
++++ b/objc/NativeAdrenoMetalV2/RayBuild.h
+@@ -24,17 +24,17 @@ struct NMRayCurveArgs { // RayCurveArgs in ray_build.metal
+ struct NMRayMotion { uint32_t at, stride, keys, borders; float start, end; uint32_t transformsAt, component; }; // RayMotionArgs
+ // Nodes for the instruction: none; inner nodes and triangles; inner nodes alone, so that triangles are tested in software (a seventh of the memory).
+ enum NMRayChip : uint32_t { NMRayChipNone, NMRayChipAll, NMRayChipInner };
+-// What the environment asks for (cpp/ray/HARDWARE.md), nullptr for a variable that is not set. Nothing without ray tracing itself. Then boxes by the instruction,
++// What NATIVE_METAL_RAY_HARDWARE asks for (cpp/ray/HARDWARE.md), nullptr if it is not set. Nothing without ray tracing itself. Then boxes by the instruction,
+ // unless NATIVE_METAL_RAY_HARDWARE says otherwise; what is not known there, also an empty value, is software.
+-constexpr NMRayChip nm_ray_chip_wanted(const char *rayTracing, const char *rayHardware) {
+-    if (!rayTracing || std::string_view(rayTracing) != "1") return NMRayChipNone;
++constexpr NMRayChip nm_ray_chip_wanted(bool rayTracing, const char *rayHardware) {
++    if (!rayTracing) return NMRayChipNone;
+     if (!rayHardware) return NMRayChipInner;
+     const std::string_view asked(rayHardware);
+     return asked == "1" ? NMRayChipAll : asked == "2" ? NMRayChipInner : NMRayChipNone;
+ }
+-static_assert(nm_ray_chip_wanted(nullptr, nullptr) == NMRayChipNone && nm_ray_chip_wanted(nullptr, "1") == NMRayChipNone && nm_ray_chip_wanted("0", "2") == NMRayChipNone);
+-static_assert(nm_ray_chip_wanted("1", nullptr) == NMRayChipInner && nm_ray_chip_wanted("1", "2") == NMRayChipInner && nm_ray_chip_wanted("1", "1") == NMRayChipAll);
+-static_assert(nm_ray_chip_wanted("1", "0") == NMRayChipNone && nm_ray_chip_wanted("1", "") == NMRayChipNone && nm_ray_chip_wanted("1", "3") == NMRayChipNone && nm_ray_chip_wanted("1", "yes") == NMRayChipNone);
++static_assert(nm_ray_chip_wanted(false, nullptr) == NMRayChipNone && nm_ray_chip_wanted(false, "1") == NMRayChipNone && nm_ray_chip_wanted(false, "2") == NMRayChipNone);
++static_assert(nm_ray_chip_wanted(true, nullptr) == NMRayChipInner && nm_ray_chip_wanted(true, "2") == NMRayChipInner && nm_ray_chip_wanted(true, "1") == NMRayChipAll);
++static_assert(nm_ray_chip_wanted(true, "0") == NMRayChipNone && nm_ray_chip_wanted(true, "") == NMRayChipNone && nm_ray_chip_wanted(true, "3") == NMRayChipNone && nm_ray_chip_wanted(true, "yes") == NMRayChipNone);
+ struct NMRayChipArgs { uint32_t at, root; }; // RayChipArgs
+ struct NMRayStepArgs { uint32_t count, slots, first, a, b, from; };
+ static_assert(sizeof(NMRayCurveArgs) == 112 && sizeof(NMRayLoadArgs) == 80 && sizeof(NMRayStepArgs) == 24);
+diff --git a/objc/NativeAdrenoMetalV2/RayParts.inc b/objc/NativeAdrenoMetalV2/RayParts.inc
+index 46cfd6f..0cdb5d4 100644
+--- a/objc/NativeAdrenoMetalV2/RayParts.inc
++++ b/objc/NativeAdrenoMetalV2/RayParts.inc
+@@ -130,8 +130,13 @@ static int32_t nm_v2_ray_parts_run(NMV2RayParts *p, NMV2DeviceState *st, uint64_
+         rc = nm_v2_ray_part_encode(p, batch, groups, threads, at, count);
+         const uint64_t start = nm_v2_uptime_ns();
+         if (rc == NM_V2_OK) rc = [st _commitBatchWithDirectLease:leaseId batch:batch outFence:outFence outFaulted:outFaulted];
+-        if (rc == NM_V2_OK && !*outFaulted) rc = nm_v2_wait_fence(st->_dev, *outFence, timeoutNs);
++        const bool submitted = rc == NM_V2_OK && !*outFaulted;
++        if (submitted) rc = nm_v2_wait_fence(st->_dev, *outFence, timeoutNs);
+         nm_v2_batch_destroy(batch);
++        if (submitted && rc != NM_V2_OK) {
++            nm_v2_ray_lost();
++            p->_measured->_rayFirst.store((uint32_t)kNMV2RayFewestThreads, std::memory_order_relaxed);
++        }
+         if (rc != NM_V2_OK || *outFaulted) return rc;
+ 
+         const double took = (double)(nm_v2_uptime_ns() - start);
+diff --git a/objc/NativeAdrenoMetalV2/RayRender.inc b/objc/NativeAdrenoMetalV2/RayRender.inc
+index b74cc4c..948de48 100644
+--- a/objc/NativeAdrenoMetalV2/RayRender.inc
++++ b/objc/NativeAdrenoMetalV2/RayRender.inc
+@@ -253,6 +253,12 @@ static std::vector<MTLScissorRect> nm_v2_ray_strips(NSUInteger width, NSUInteger
+         [self _drawInto:_descriptor strip:everywhere sysmem:NO];
+         return;
+     }
++    if (NSError *stopped = nm_v2_ray_given_up()) {
++        NMV2_LOCK(_cmdBuf) {
++            if (!_cmdBuf->_error) _cmdBuf->_error = stopped;
++        }
++        return;
++    }
+     const BOOL sysmem = [self _canUseSysmem];
+     if (!tracing.count || _whole) {
+         if (![self _seal] || ![self _drawInto:_descriptor strip:everywhere sysmem:(vertices && sysmem)] || ![self _seal]) return;
+@@ -285,7 +291,10 @@ static std::vector<MTLScissorRect> nm_v2_ray_strips(NSUInteger width, NSUInteger
+         for (NSUInteger c = 0; c < 8u; ++c) keep(part.colorAttachments[c]);
+         keep(part.depthAttachment);
+         keep(part.stencilAttachment);
+-        if (![self _drawInto:part strip:(strips.size() == 1u ? everywhere : strips[i]) sysmem:((strips.size() > 1u || vertices) && sysmem)]) return;
++        _cmdBuf->_rayAlone = YES;
++        const BOOL drawn = [self _drawInto:part strip:(strips.size() == 1u ? everywhere : strips[i]) sysmem:((strips.size() > 1u || vertices) && sysmem)];
++        _cmdBuf->_rayAlone = NO;
++        if (!drawn) return;
+         if (![_cmdBuf _sealCurrentBatchSegment]) return;
+         _cmdBuf->_segments.lastObject->_rayPass = pass;
+     }
+diff --git a/objc/NativeAdrenoMetalV2/RayTracing.inc b/objc/NativeAdrenoMetalV2/RayTracing.inc
+index 1f94813..bd54e08 100644
+--- a/objc/NativeAdrenoMetalV2/RayTracing.inc
++++ b/objc/NativeAdrenoMetalV2/RayTracing.inc
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // RayTracing.inc - ray tracing in software, and where it can with the chip's instruction (cpp/ray/HARDWARE.md), part of NativeAdrenoMetalV2.mm: triangles, bounding boxes, curves and instances, also of instances and in motion, in kernels, vertex and fragment functions.
+ // RayBuild.h builds the structures, cpp/ray/ray_walk.metal walks through them, RayTables.inc has the function tables, RayParts.inc divides
+-// long dispatches and RayRender.inc long render passes. The device goes on saying NO to supportsRaytracing. Only in a process started with NATIVE_METAL_RAY_TRACING=1, for tests, do the methods below do something and are
++// long dispatches and RayRender.inc long render passes. Only in the apps the user chose, and in a process started with NATIVE_METAL_RAY_TRACING=1 (RayApps.h), does the device say it traces rays, do the methods below do something and are
+ // shaders with ray tracing compiled. Otherwise they answer nil and sizes of 0, as if there were no memory.
+ // Motion, measured against an Apple M3: the same primitives, instances and vanishing; distances within 2e-5 of the exact ones there and
+ // here. Different on purpose: with start > end a primitive stays at its last key (Apple: another key for each choice of borders); at a time
+@@ -125,6 +125,15 @@ static NSError *nm_v2_ray_take_trouble(id<MTLDevice> device) {
+     return nm_make_error(NM_V2_ERR_INVALID_ARG, why);
+ }
+ 
++static NSError *nm_v2_ray_given_up(void) {
++    if (sNMV2RayLost.load(std::memory_order_relaxed) < kNMV2RayMostLost) return nil;
++    return nm_make_error(NM_V2_ERR_UNSUPPORTED, @"ray tracing was stopped for this program: too many of its jobs took longer than a second or failed. It works again after a new start");
++}
++static void nm_v2_ray_lost(void) {
++    const uint32_t lost = sNMV2RayLost.fetch_add(1u, std::memory_order_relaxed) + 1u;
++    if (lost <= kNMV2RayMostLost) nm_v2_oslog_err("a job with rays was lost (%u)%s", lost, lost == kNMV2RayMostLost ? "; no more rays for this process" : "");
++}
++
+ // What a shader can get to through a structure, as far as the driver knows it: not structures named by their number in a buffer.
+ static const char kNMRayInsideKey = 0;
+ static void nm_v2_as_set_inside(id structure, NSArray *inside) {
+@@ -451,11 +460,11 @@ static void nm_v2_as_set_held(id structure, NMV2RayHeld h) {
+ }
+ @end
+ 
+-// Only in processes started with NATIVE_METAL_RAY_TRACING=1, and only on an Adreno 750: the instruction for boxes, or what NATIVE_METAL_RAY_HARDWARE asks
++// Only where ray tracing is on, and only on an Adreno 750: the instruction for boxes, or what NATIVE_METAL_RAY_HARDWARE asks
+ // for (nm_ray_chip_wanted). Then kernels have the instruction, and structures the nodes for it (cpp/ray/HARDWARE.md); everything else stays in software.
+ static NMRayChip nm_v2_ray_hardware_mode(id<MTLDevice> device) {
+     static const NMRayChip wanted = []() {
+-        const NMRayChip mode = nm_ray_chip_wanted(getenv("NATIVE_METAL_RAY_TRACING"), getenv("NATIVE_METAL_RAY_HARDWARE"));
++        const NMRayChip mode = nm_ray_chip_wanted(nm_v2_ray_tracing_enabled(), getenv("NATIVE_METAL_RAY_HARDWARE"));
+         if (mode != NMRayChipNone) nm_v2_oslog_err("rays by the chip's instruction where it can (NATIVE_METAL_RAY_HARDWARE)%s", mode == NMRayChipInner ? ", for boxes only" : "");
+         return mode;
+     }();
+@@ -465,14 +474,28 @@ static NMRayChip nm_v2_ray_hardware_mode(id<MTLDevice> device) {
+ }
+ static BOOL nm_v2_ray_hardware_enabled(id<MTLDevice> device) { return nm_v2_ray_hardware_mode(device) != NMRayChipNone; }
+ 
++// What the device says of itself where ray tracing is on. Metal's functions for it work in kernels, vertex and fragment functions, also with moving
++// primitives. Not said, because a part is missing: supportsFunctionPointers and ...FromRender (tables of visible functions do work, but functions
++// cannot call themselves, nor be added to a pipeline later), any Apple GPU family (each stands for much more than rays), and the private answers.
++@interface NMV2RayAnswers : NSObject
++@end
++@implementation NMV2RayAnswers
++- (BOOL)supportsRaytracing { return YES; }
++- (BOOL)supportsRaytracingFromRender { return YES; }
++- (BOOL)supportsPrimitiveMotionBlur { return YES; }
++@end
++
+ static void nm_v2_add_ray_tracing(Class device) {
+-    if (nm_v2_ray_tracing_enabled()) nm_v2_oslog_err("ray tracing is switched on (NATIVE_METAL_RAY_TRACING), for tests only");
++    const BOOL on = nm_v2_ray_tracing_enabled();
++    if (on) nm_v2_oslog_err("ray tracing is on for this program (%s)", getenv("NATIVE_METAL_RAY_TRACING") ? "NATIVE_METAL_RAY_TRACING" : "the user's list");
+     const std::pair<Class, Class> all[] = {{device, [NMV2RayDeviceMethods class]},
+                                            {[NMV2CommandBuffer class], [NMV2RayCommandBufferMethods class]},
+                                            {[NMV2ComputeCommandEncoder class], [NMV2RayComputeEncoderMethods class]},
+                                            {[NMV2RenderCommandEncoder class], [NMV2RayRenderEncoderMethods class]},
+-                                           {[NMV2DeferredRenderCommandEncoder class], [NMV2RayRenderEncoderMethods class]}};
++                                           {[NMV2DeferredRenderCommandEncoder class], [NMV2RayRenderEncoderMethods class]},
++                                           {device, on ? [NMV2RayAnswers class] : Nil}};
+     for (const auto &[to, from] : all) {
++        if (!from) continue;
+         unsigned count = 0;
+         Method *methods = class_copyMethodList(from, &count);
+         for (unsigned i = 0; i < count; ++i)

@@ -1,0 +1,49 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Cures a fault of our patch 0009.
+
+Command buffers whose GPU work was fine ended with "nm_v2_wait_fence failed" (-10). The block that waits for the last fence runs on another
+queue, after the function that made it has returned; since 0009 it read the end of the waiting time from that function's stack. It now has its
+own copy. Every program was affected, whenever a command buffer was not finished yet when the waiting began.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 9a6c818..301dc1c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1357,6 +1357,12 @@ static inline uint64_t nm_v2_uptime_ns(void) {
+     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+ }
+ 
++// Time left until a deadline of nm_v2_uptime_ns; 1 when it has passed (0 would only ask, not wait).
++static inline uint64_t nm_v2_ns_until(uint64_t deadlineNs) {
++    const uint64_t now = nm_v2_uptime_ns();
++    return (now < deadlineNs) ? (deadlineNs - now) : 1ULL;
++}
++
+ static inline BOOL nm_v2_iosurface_coherency_cacheable(uint32_t mode) {
+     return (mode == NM_COHERENCY_OWNED_COHERENT ||
+             mode == NM_COHERENCY_HOST_IMPORT_EXPLICIT_MAINT);
+@@ -21087,10 +21093,9 @@ - (void)_executeCommitOnSubmitQueue {
+     double longWorkStart = 0.0; // when the first job of a divided dispatch or build began
+     uint64_t sharedWaitDeadlineNs =
+         (startWaitNs <= UINT64_MAX - waitBudgetNs) ? (startWaitNs + waitBudgetNs) : UINT64_MAX;
+-    auto remainingWaitNs = [&sharedWaitDeadlineNs]() -> uint64_t {
+-        const uint64_t now = nm_v2_uptime_ns();
+-        return (now < sharedWaitDeadlineNs) ? (sharedWaitDeadlineNs - now) : 1ULL;
+-    };
++    // The deadline moves while the segments run, so this looks at the variable itself. Only for use before this method
++    // returns: a block that runs later takes a copy of the deadline (tailWaitDeadlineNs).
++    auto remainingWaitNs = [&sharedWaitDeadlineNs]() -> uint64_t { return nm_v2_ns_until(sharedWaitDeadlineNs); };
+ 
+     // D2-P0.3 / D2-P0.4 / #510: Execute any earlier ordered segments (split GPU batches, mid-CB
+     // event waits, and deferred CPU blit fallbacks) strictly in program order BEFORE committing tail.
+@@ -21719,8 +21724,9 @@ - (void)_executeCommitOnSubmitQueue {
+         }
+     } else if (submittedFence != 0 && st && st->_dev) {
+         if (st->_completionQueue) {
++            const uint64_t tailWaitDeadlineNs = sharedWaitDeadlineNs;
+             [st _dispatchCompletion:^{
+-                const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
++                const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, nm_v2_ns_until(tailWaitDeadlineNs));
+                 const BOOL tailRetired = (wrc == NM_V2_OK);
+                 const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+                     ? NM_V2_ERR_TIMEOUT

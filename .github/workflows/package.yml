@@ -8,17 +8,12 @@ on:
       part:
         description: Select an independent build. Graphics includes the trust cache.
         type: choice
-        options: [kernel, graphics, both, uefi]
-        default: kernel
+        options: [graphics]
+        default: graphics
       recipient:
         description: One age 1.4 public recipient (age1pq1...). Never supply a private key.
         type: string
         required: true
-      data_gib:
-        description: Optional Data volume size in GiB. Leave empty to skip the seed job.
-        type: string
-        required: false
-        default: ''
 
 permissions:
   contents: read
@@ -30,17 +25,10 @@ concurrency:
 env:
   DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
   OS_PROFILE: macos-27.3-26C5035r
-  DATA_GIB: ${{ inputs.data_gib }}
-  RAM_DATA_GIB: 1
 
 jobs:
-  uefi:
-    if: inputs.part == 'uefi' && github.event.repository.visibility == 'public'
-    uses: ./.github/workflows/uefi-check.yml
-    with:
-      recipient: ${{ inputs.recipient }}
   kernel:
-    if: inputs.part != 'uefi'
+    if: inputs.part == 'graphics' && github.event.repository.visibility == 'public'
     name: ${{ inputs.part }}
     runs-on: macos-26-intel
     timeout-minutes: 180
@@ -159,7 +147,10 @@ jobs:
           git clone --filter=blob:none "$(pin git)" NativeMetal
           git -C NativeMetal checkout "$(pin commit)"
           python3 device/scripts/cloud-patches.py . --group metal --apply
-          git -C NativeMetal diff --stat
+          git -C NativeMetal diff --cached --stat
+          test "$(git -C NativeMetal write-tree)" = 2aec1d7d5cf3e45406acfe0a51469e64f2bee9f9
+          git -C NativeMetal diff --exit-code
+          test "$(find device/patches/nativemetal -name '*.patch' -type f | wc -l)" -eq 47
       - name: Mesa
         if: inputs.part != 'kernel'
         working-directory: UniXNU
@@ -388,6 +379,7 @@ jobs:
                     'executable_sha256': digest(contents / 'MacOS/NativeAdrenoMetal'),
                     'bundle_tar_sha256': digest(out / 'metal-bundle.tar'),
                     'nativemetal': run('git', '-C', nm, 'rev-parse', 'HEAD').strip(), 'rust': toolchain,
+                    'metal_source_tree': run('git', '-C', nm, 'write-tree').strip(),
                     'iogpu': iogpu, 'pac_renames': renames}
           (out / 'metal-bundle.json').write_text(json.dumps(report, indent=2) + '\n')
           print(json.dumps(report, indent=2))
@@ -614,261 +606,3 @@ jobs:
           retention-days: 3
           if-no-files-found: ignore
           path: UniXNU/out/tb321fu/*/*/logs/
-
-  seed:
-    if: inputs.data_gib != '' && inputs.part != 'uefi'
-    runs-on: macos-26
-    timeout-minutes: 120
-    steps:
-      - name: Validate requested logical size
-        run: |
-          set -euo pipefail
-          [[ "$DATA_GIB" =~ ^[1-9][0-9]{0,2}$ ]] && (( DATA_GIB >= 3 && DATA_GIB < 237 )) || exit 1
-      - name: Validate the public artifact recipient
-        env:
-          RECIPIENT: ${{ inputs.recipient }}
-        run: |
-          set -euo pipefail
-          [[ "$RECIPIENT" =~ ^age1pq1[0-9a-z]+$ ]] || exit 1
-          printf '%s\n' "$RECIPIENT" > "$RUNNER_TEMP/y700.pub"
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          path: device
-          persist-credentials: false
-      - name: UniXNU
-        run: |
-          set -euo pipefail
-          commit=$(python3 -c 'import tomllib; print(tomllib.load(open("device/upstream.toml", "rb"))["unixnu"]["commit"])')
-          grow=$(python3 -c 'import tomllib; print(tomllib.load(open("device/upstream.toml", "rb"))["unixnu"]["seed_grow_commit"])')
-          git clone --filter=blob:none https://github.com/UniXNU/UniXNU.git UniXNU
-          git -C UniXNU checkout "$commit"
-          git -C UniXNU submodule update --init --depth 1 -- drivers/DarwinBoot
-          git -C UniXNU checkout "$grow" -- scripts/seed-data-grow.py
-          git -C UniXNU apply ../device/patches/unixnu/seed-floor-1gib.patch
-      - name: tools
-        env:
-          IPSW_VERSION: 3.1.758
-          IPSW_SHA256: f72b28f75208f72a2771c089a4110998a860ef5facf62835eaac545cae3e98d9
-        run: |
-          set -euo pipefail
-          archive=ipsw_${IPSW_VERSION}_macOS_arm64_extras.tar.gz
-          curl -fsSL -o "$RUNNER_TEMP/$archive" "https://github.com/blacktop/ipsw/releases/download/v$IPSW_VERSION/$archive"
-          echo "$IPSW_SHA256  $RUNNER_TEMP/$archive" | shasum -a 256 -c
-          mkdir "$RUNNER_TEMP/ipsw"
-          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/ipsw"
-          echo "$RUNNER_TEMP/ipsw" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/ipsw/ipsw" version
-      - name: age
-        env:
-          AGE_VERSION: 1.4.0
-          AGE_SHA256: 4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876
-        run: |
-          set -euo pipefail
-          archive=age-v${AGE_VERSION}-darwin-arm64.tar.gz
-          curl -fsSL -o "$RUNNER_TEMP/$archive" "https://github.com/FiloSottile/age/releases/download/v$AGE_VERSION/$archive"
-          echo "$AGE_SHA256  $RUNNER_TEMP/$archive" | shasum -a 256 -c
-          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/age/age" --version
-      - name: SoC sources
-        working-directory: UniXNU
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: ./unixnu fetch sm8650 -D ../device --os "$OS_PROFILE"
-      - name: OS image
-        working-directory: UniXNU
-        run: |
-          set -euo pipefail
-          member=$(./unixnu ipsw fetch OS -D ../device --os "$OS_PROFILE" | grep -v '^== ')
-          image=$(python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, "scripts"); from unixnu.ipsw import decrypt_aea; print(decrypt_aea(Path(sys.argv[1])))' "$member" | grep -v '^== ')
-          rm -f "${member:?}"
-          echo "OS_IMAGE=$image" >> "$GITHUB_ENV"
-      - name: System tools
-        working-directory: UniXNU
-        run: |
-          set -euo pipefail
-          out=../out/data-seed
-          mkdir -p "$out"
-          python3 - "$OS_IMAGE" "$out" "$RUNNER_TEMP/system-tools" <<'PY'
-          import hashlib, importlib.util, json, shutil, stat, subprocess, sys
-          from pathlib import Path
-          image, out, work = Path(sys.argv[1]), Path(sys.argv[2]).resolve(), Path(sys.argv[3])
-          def module(name, path):
-              spec = importlib.util.spec_from_file_location(name, path)
-              loaded = importlib.util.module_from_spec(spec)
-              spec.loader.exec_module(loaded)
-              return loaded
-          runtime = module('boot_runtime', 'scripts/build-boot-runtime.py')
-          check = module('check', '../device/scripts/check-tb321fu-payload.py')
-          name, tool, thin = 'usr/bin/caffeinate', work / 'caffeinate', work / 'caffeinate-arm64e'
-          (work / 'mount').mkdir(parents=True)
-          with runtime.os_mount(image, work / 'mount') as root:
-              mode = (root / name).lstat().st_mode
-              if not stat.S_ISREG(mode) or not mode & 0o111:
-                  raise SystemExit(f'{name} is no regular file with execute bits in the OS image')
-              shutil.copyfile(root / name, tool)
-          whole = tool.read_bytes()
-          slices = subprocess.run(['lipo', '-archs', str(tool)], check=True, text=True,
-                                  stdout=subprocess.PIPE).stdout.split()
-          if 'arm64e' not in slices:
-              raise SystemExit(f'{name} holds the slices {slices}, no arm64e')
-          if whole[:4] in (b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'):
-              subprocess.run(['lipo', '-thin', 'arm64e', str(tool), '-output', str(thin)], check=True)
-          else:
-              shutil.copyfile(tool, thin)
-          sliced = thin.read_bytes()
-          cdhash = check.cdhash(sliced)
-          if cdhash is None:
-              raise SystemExit(f'{name} has no one SHA-256 CodeDirectory in its arm64e slice')
-          record = {'path': '/' + name, 'mode': f'{stat.S_IMODE(mode):o}', 'bytes': len(whole),
-                    'sha256': hashlib.sha256(whole).hexdigest(), 'slices': slices, 'arm64e_bytes': len(sliced),
-                    'arm64e_sha256': hashlib.sha256(sliced).hexdigest(), 'arm64e_cdhash': cdhash.hex()}
-          (out / 'system-tools.json').write_text(json.dumps({'caffeinate': record}, indent=2) + '\n')
-          print(f'{name}: {len(whole)} bytes, slices {" ".join(slices)}, arm64e slice {len(sliced)} bytes')
-          PY
-      - name: Data seed
-        working-directory: UniXNU
-        run: |
-          set -euo pipefail
-          uuid=$(sed -n 's/^CONFIG_XNU_OWNER_DATA_VOLUME_UUID="\(.*\)"$/\1/p' ../device/configs/tb321fu_macos_defconfig)
-          py=$(command -v python3)
-          out=../out/data-seed
-          mkdir -p build "$out"
-          sudo "$py" scripts/make-macos-data-seed.py "$OS_IMAGE" "$out/data.dbr" --gib "$DATA_GIB" --volume-uuid "$uuid"
-          sudo "$py" scripts/make-macos-data-seed.py "$OS_IMAGE" "$out/data-ram.dbr" --gib "$RAM_DATA_GIB" --volume-uuid "$uuid"
-          sudo "$py" ../device/scripts/check-tb321fu-seed.py --unixnu . --volume-uuid "$uuid" "$out/data.dbr" | tee "$out/seed-check.json"
-          sudo "$py" ../device/scripts/check-tb321fu-seed.py --unixnu . --volume-uuid "$uuid" "$out/data-ram.dbr" | tee "$out/seed-check-ram.json"
-          cd "$out"
-          python3 - <<'PY'
-          import json, os
-          for name, key in (('seed-check.json', 'DATA_GIB'), ('seed-check-ram.json', 'RAM_DATA_GIB')):
-              size, gib = json.load(open(name))['logical_bytes'], int(os.environ[key])
-              print(f'{name}: logical_bytes {size} ({size:#x})')
-              if size != gib * 1024**3:
-                  raise SystemExit(f'{name}: {size} bytes, not {gib} GiB')
-          PY
-          shasum -a 256 data.dbr data-ram.dbr seed-check.json seed-check-ram.json system-tools.json
-          for f in data.dbr data-ram.dbr seed-check.json seed-check-ram.json system-tools.json; do
-            age -R "$RUNNER_TEMP/y700.pub" -o "$f.age" "$f"
-          done
-          shasum -a 256 data.dbr.age data-ram.dbr.age seed-check.json.age seed-check-ram.json.age system-tools.json.age > SHA256SUMS
-          cat SHA256SUMS
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: data-seed
-          retention-days: 3
-          if-no-files-found: error
-          path: |
-            out/data-seed/data.dbr.age
-            out/data-seed/data-ram.dbr.age
-            out/data-seed/seed-check.json.age
-            out/data-seed/seed-check-ram.json.age
-            out/data-seed/system-tools.json.age
-            out/data-seed/SHA256SUMS
-      - name: launchd
-        working-directory: UniXNU
-        run: |
-          set -euo pipefail
-          out=../out/launchd
-          mkdir -p "$out"
-          python3 - "$OS_IMAGE" "$out" <<'PY'
-          import datetime, hashlib, importlib.util, json, plistlib, shutil, struct, sys, tarfile
-          from pathlib import Path
-          from xml.parsers.expat import ExpatError
-          image, out = Path(sys.argv[1]), Path(sys.argv[2]).resolve()
-          spec = importlib.util.spec_from_file_location('boot_runtime', 'scripts/build-boot-runtime.py')
-          runtime = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(runtime)
-          work = out / 'mount'
-          work.mkdir()
-          with runtime.os_mount(image, work) as root:
-              shutil.copyfile(root / 'sbin/launchd', out / 'launchd')
-              extra = [root / 'usr/libexec/applekeystored']
-              for folder in ('System/Library/Sandbox/Profiles', 'usr/share/sandbox'):
-                  extra += sorted((root / folder).glob('*applekeystored*')) if (root / folder).is_dir() else []
-              with tarfile.open(out / 'launchd-extra.tar', 'w') as bundle:
-                  for path in extra:
-                      bundle.add(path, arcname=str(path.relative_to(root)), recursive=False)
-              print(f'launchd-extra.tar: {len(extra)} files')
-          data = (out / 'launchd').read_bytes()
-          magic = struct.unpack_from('>I', data)[0]
-          if magic in (0xcafebabe, 0xcafebabf):
-              wide = magic == 0xcafebabf
-              bases = [struct.unpack_from('>iiQQII' if wide else '>iiIII', data, 8 + i * (32 if wide else 20))[2]
-                       for i in range(struct.unpack_from('>I', data, 4)[0])]
-          else:
-              bases = [0]
-          def sections(base):
-              if struct.unpack_from('<I', data, base)[0] != 0xfeedfacf:
-                  raise SystemExit(f'launchd: no 64-bit Mach-O header at {base:#x}')
-              at = base + 32
-              for _ in range(struct.unpack_from('<I', data, base + 16)[0]):
-                  cmd, size = struct.unpack_from('<II', data, at)
-                  if cmd == 0x19:
-                      for i in range(struct.unpack_from('<I', data, at + 64)[0]):
-                          s = at + 72 + i * 80
-                          length, offset = struct.unpack_from('<QI', data, s + 40)
-                          if offset:
-                              yield (data[s + 16:s + 32].rstrip(b'\0').decode(), data[s:s + 16].rstrip(b'\0').decode(),
-                                     base + offset, data[base + offset:base + offset + length])
-                  at += size
-          def plain(value):
-              if isinstance(value, dict):
-                  return {key: plain(item) for key, item in value.items()}
-              if isinstance(value, list):
-                  return [plain(item) for item in value]
-              if isinstance(value, bytes):
-                  return {'data': value.hex()}
-              if isinstance(value, datetime.datetime):
-                  return {'date': value.isoformat()}
-              return value
-          def tasks(value):
-              if isinstance(value, dict):
-                  own = any(key in value for key in ('Program', 'ProgramArguments')) or any(
-                      str(key).startswith('Require') for key in value)
-                  return own + sum(tasks(item) for item in value.values())
-              if isinstance(value, list):
-                  return sum(tasks(item) for item in value)
-              return 0
-          def parsed(raw):
-              try:
-                  return plistlib.loads(raw)
-              except (ValueError, ExpatError):
-                  return None
-          found = []
-          for base in bases:
-              for segment, section, offset, body in sections(base):
-                  candidates = []
-                  if body.startswith(b'bplist00'):
-                      candidates.append((0, body if parsed(body) is not None else body.rstrip(b'\0')))
-                  at = body.find(b'<?xml')
-                  while at >= 0:
-                      end = body.find(b'</plist>', at)
-                      if end > at:
-                          candidates.append((at, body[at:end + 8]))
-                      at = body.find(b'<?xml', at + 1)
-                  for start, raw in candidates:
-                      value = parsed(raw)
-                      if value is not None:
-                          found.append({'segment': segment, 'section': section, 'offset': offset + start,
-                                        'sha256': hashlib.sha256(raw).hexdigest(), 'plist': plain(value)})
-          (out / 'launchd-plists.json').write_text(json.dumps(found, indent=2) + '\n')
-          print(f'launchd: {len(found)} property lists, {sum(tasks(item["plist"]) for item in found)} tasks')
-          PY
-          cd "$out"
-          shasum -a 256 launchd launchd-plists.json launchd-extra.tar
-          for f in launchd launchd-plists.json launchd-extra.tar; do
-            age -R "$RUNNER_TEMP/y700.pub" -o "$f.age" "$f"
-          done
-          shasum -a 256 launchd.age launchd-plists.json.age launchd-extra.tar.age > SHA256SUMS
-          cat SHA256SUMS
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: launchd
-          retention-days: 3
-          if-no-files-found: error
-          path: |
-            out/launchd/launchd.age
-            out/launchd/launchd-plists.json.age
-            out/launchd/launchd-extra.tar.age
-            out/launchd/SHA256SUMS

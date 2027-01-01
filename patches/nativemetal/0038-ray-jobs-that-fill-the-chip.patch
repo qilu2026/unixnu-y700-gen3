@@ -1,0 +1,124 @@
+SPDX-License-Identifier: MIT
+Written for this driver, from times measured on the Adreno 750.
+
+A job of rays lasts as long as its longest ray, however few threads it has. The jobs of a dispatch went down to a few hundred threads to stay
+near 10 ms, which gained nothing and left the chip idle. They now fill it unless they take more than 30 ms. A pipeline's first dispatch has
+jobs of at most 16384 threads.
+
+diff --git a/objc/NativeAdrenoMetalV2/RayPartSize.h b/objc/NativeAdrenoMetalV2/RayPartSize.h
+new file mode 100644
+index 0000000..cab157a
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/RayPartSize.h
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: MIT
++// RayPartSize.h - how many threads the next job of a dispatch in parts gets (RayParts.inc). No Metal in here, so that it can be tried on any machine.
++//
++// Measured on an Adreno 750 with a scene of 200,000 bodies: a job lasts as long as its longest ray, about 9 ms with 64 threads and with 1,000,
++// 18 ms with 5,000. So a job of fewer threads than the chip runs at once is hardly shorter, and only wastes the chip. Below kFull threads the
++// size therefore goes down only when the jobs are much too long.
++#pragma once
++#include <algorithm>
++#include <cstdint>
++
++namespace nm_ray_parts {
++constexpr double kAimNs = 10e6;           // a job should take this long
++constexpr double kLongNs = 30e6;          // and one that is as small as is useful may take this long
++constexpr double kWorstNs = 80e6;         // no job may take longer than this if every thread cost the most that was seen
++constexpr uint64_t kFirstThreads = 1024u; // the first job; a dispatch of no more threads is not divided
++constexpr uint64_t kUnknownThreads = 256u; // the first job of a pipeline that was never measured
++constexpr uint64_t kFewestThreads = 64u;  // or one threadgroup
++constexpr uint64_t kFullThreads = 4096u;  // fewer do not fill the chip
++constexpr uint64_t kMostThreads = 65536u;
++constexpr uint64_t kMostUnknown = 16384u; // in the first dispatch of a pipeline
++
++// size: what the job before was meant to have, ran and took: what it had and its time, worst: the most a thread cost of late (0: not known).
++inline uint64_t next_size(uint64_t size, uint64_t ran, double took, float worst, bool known) {
++    const double each = std::max(took / static_cast<double>(ran), 1e-3);
++    double next = kAimNs / each;
++    if (next < static_cast<double>(kFullThreads)) { // as many as fill the chip, but no more than would take kLongNs if all took part in it alike
++        const double least = took > kWorstNs ? static_cast<double>(kFewestThreads) : took > kLongNs ? static_cast<double>(kFirstThreads) : 0.0;
++        next = std::max(std::min(kLongNs / each, static_cast<double>(kFullThreads)), least);
++    }
++    next = std::min({next, static_cast<double>(size) * 4.0, static_cast<double>(known ? kMostThreads : kMostUnknown)});
++    if (worst > 0.0f) next = std::min(next, kWorstNs / static_cast<double>(worst));
++    return static_cast<uint64_t>(std::max(next, static_cast<double>(kFewestThreads)));
++}
++} // namespace nm_ray_parts
+diff --git a/objc/NativeAdrenoMetalV2/RayParts.inc b/objc/NativeAdrenoMetalV2/RayParts.inc
+index 0cdb5d4..9be59d2 100644
+--- a/objc/NativeAdrenoMetalV2/RayParts.inc
++++ b/objc/NativeAdrenoMetalV2/RayParts.inc
+@@ -7,12 +7,9 @@
+ // the limit, so that a job may turn out many times dearer than the one before. A pipeline whose first jobs took much longer than the aim
+ // starts with smaller ones from the next dispatch on, until they are cheap again. One that was never measured starts with a quarter, too: whether
+ // the walk goes by the instruction or in software is only known by the time it takes.
+-static constexpr double kNMV2RayAimNs = 10e6;           // a job should take this long
+-static constexpr double kNMV2RayWorstNs = 80e6;         // and not longer than this if every thread cost the most that was seen
+-static constexpr uint64_t kNMV2RayFirstThreads = 1024u; // the first job; a dispatch of no more threads is not divided
+-static constexpr uint64_t kNMV2RayUnknownThreads = 256u; // the first job of a pipeline that was never measured
+-static constexpr uint64_t kNMV2RayFewestThreads = 64u;  // or one threadgroup
+-static constexpr uint64_t kNMV2RayMostThreads = 65536u;
++// Smaller jobs than fill the chip gain nothing: RayPartSize.h.
++#include "RayPartSize.h"
++static constexpr double kNMV2RayAimNs = nm_ray_parts::kAimNs; // for RayRender.inc, too
+ 
+ // NATIVE_METAL_RAY_JOB_THREADS=N, for tests: jobs of N threads (at least one threadgroup), whatever they take.
+ static uint64_t nm_v2_ray_fixed_job(void) {
+@@ -25,7 +22,7 @@ static uint64_t nm_v2_ray_fixed_job(void) {
+ static uint64_t nm_v2_ray_first_job(NMV2ComputePipelineState *pipeline) {
+     if (nm_v2_ray_fixed_job()) return nm_v2_ray_fixed_job();
+     const uint64_t learned = pipeline ? pipeline->_rayFirst.load(std::memory_order_relaxed) : 0u;
+-    return learned ? learned : kNMV2RayFirstThreads;
++    return learned ? learned : nm_ray_parts::kFirstThreads;
+ }
+ 
+ @implementation NMV2RayParts
+@@ -114,7 +111,8 @@ static int32_t nm_v2_ray_parts_run(NMV2RayParts *p, NMV2DeviceState *st, uint64_
+     std::atomic<float> &worst = p->_measured->_rayWorstNs; // two dispatches at once may lose a value, which does no harm
+     const uint64_t first = nm_v2_ray_first_job(p->_measured);
+     uint64_t at[3] = {0u, 0u, 0u}, size = first, jobs = 0u, largest = 0u;
+-    if (fixed == 0u && p->_measured->_rayFirst.load(std::memory_order_relaxed) == 0u) size = std::min(size, kNMV2RayUnknownThreads);
++    const bool known = p->_measured->_rayFirst.load(std::memory_order_relaxed) != 0u;
++    if (fixed == 0u && !known) size = std::min(size, nm_ray_parts::kUnknownThreads);
+     double longest = 0, sum = 0, dear = 0; // dear: the most a thread cost in a job that took clearly too long
+     while (at[2] < groups[2]) {
+         // In the order of the grid: the rest of a row, or whole rows, or whole layers.
+@@ -135,7 +133,7 @@ static int32_t nm_v2_ray_parts_run(NMV2RayParts *p, NMV2DeviceState *st, uint64_
+         nm_v2_batch_destroy(batch);
+         if (submitted && rc != NM_V2_OK) {
+             nm_v2_ray_lost();
+-            p->_measured->_rayFirst.store((uint32_t)kNMV2RayFewestThreads, std::memory_order_relaxed);
++            p->_measured->_rayFirst.store((uint32_t)nm_ray_parts::kFewestThreads, std::memory_order_relaxed);
+         }
+         if (rc != NM_V2_OK || *outFaulted) return rc;
+ 
+@@ -146,14 +144,12 @@ static int32_t nm_v2_ray_parts_run(NMV2RayParts *p, NMV2DeviceState *st, uint64_
+         largest = std::max(largest, ran);
+         longest = std::max(longest, took);
+         sum += took;
+-        if (took > 1.5 * kNMV2RayAimNs) dear = std::max(dear, each);
++        if (took > 1.5 * nm_ray_parts::kAimNs) dear = std::max(dear, took > nm_ray_parts::kLongNs ? each : took / (double)std::max(ran, nm_ray_parts::kFullThreads));
+         if (!fixed) {
+             float w = worst.load(std::memory_order_relaxed) * 0.99f; // forgotten slowly: the scene may change
+-            if (ran >= kNMV2RayFirstThreads) w = std::max(w, (float)each); // in a smaller job the start and the end would count
++            if (ran >= nm_ray_parts::kFirstThreads) w = std::max(w, (float)each); // in a smaller job the start and the end would count
+             worst.store(w, std::memory_order_relaxed);
+-            double next = std::min({kNMV2RayAimNs / std::max(each, 1e-3), (double)size * 4.0, (double)kNMV2RayMostThreads});
+-            if (w > 0.0f) next = std::min(next, kNMV2RayWorstNs / w);
+-            size = (uint64_t)std::max(next, (double)kNMV2RayFewestThreads);
++            size = nm_ray_parts::next_size(size, ran, took, w, known);
+         }
+         at[0] += count[0];
+         if (at[0] >= groups[0]) {
+@@ -167,8 +163,8 @@ static int32_t nm_v2_ray_parts_run(NMV2RayParts *p, NMV2DeviceState *st, uint64_
+     }
+     if (!fixed) {
+         uint64_t learned = first;
+-        if (dear > 0) learned = std::min(first, std::max((uint64_t)(kNMV2RayAimNs / dear), kNMV2RayFewestThreads));
+-        else if (longest < 0.5 * kNMV2RayAimNs) learned = std::min(first * 2u, kNMV2RayFirstThreads);
++        if (dear > 0) learned = std::min(first, std::max((uint64_t)(nm_ray_parts::kAimNs / dear), nm_ray_parts::kFewestThreads));
++        else if (longest < 0.5 * nm_ray_parts::kAimNs) learned = std::min(first * 2u, nm_ray_parts::kFirstThreads);
+         p->_measured->_rayFirst.store((uint32_t)learned, std::memory_order_relaxed);
+     }
+     double before_ = sNMV2RayLongestNs.load(std::memory_order_relaxed);

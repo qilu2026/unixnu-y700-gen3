@@ -1,0 +1,50 @@
+--- a/scripts/rust-pac-rewrite.py
++++ b/scripts/rust-pac-rewrite.py
+@@ -5,7 +5,9 @@
+ 
+ rustc's arm64e code calls function pointers with a plain blr/br, which faults on the signed pointers the rest of an arm64e process hands
+ out (drivers/AdrenoMetal/bridge/RustPacBoundary.c). Every blr Xn / br Xn inside a function the link map attributes to an object of
+-ARCHIVE_NAME becomes bl / b to nmb_pac_call_xN (xpaci; br), in place, before the image is signed. blr/br x30 is left alone and counted."""
++ARCHIVE_NAME becomes bl to nmb_pac_call_xN / b to nmb_pac_jump_xN, in place, before the image is signed. blr/br x30 is left alone and counted.
++The call helper may use x16 (a call may lose it); after a br, which can be a jump table inside a function, x16 may still be needed, so the
++jump helper touches nothing but xN. An image without jump helpers whose call helper uses x16 is refused."""
+ import re
+ import struct
+ import sys
+@@ -34,10 +36,12 @@
+         if m: symbols.append((int(m.group(1), 16), int(m.group(2), 16), int(m.group(3)), m.group(4)))
+ if not files or not text:
+     sys.exit('the map names no object of %s or no __TEXT,__text' % archive)
+-tramp = {}
++tramp, jump = {}, {}
+ for address, size, index, name in symbols:
+     m = re.fullmatch(r'_nmb_pac_call_x(\d+)', name)
+     if m: tramp[int(m.group(1))] = address
++    m = re.fullmatch(r'_nmb_pac_jump_x(\d+)', name)
++    if m: jump[int(m.group(1))] = address
+ if sorted(tramp) != list(range(30)):
+     sys.exit('trampolines missing: %s' % sorted(set(range(30)) - set(tramp)))
+ 
+@@ -52,6 +56,13 @@
+     at += size
+ vmaddr, vmsize, fileoff = segment
+ lo, hi = text[0], text[0] + text[1]
++if not jump:
++    # xpaci x0; br x0: such a call helper serves jumps as well.
++    if struct.unpack_from('<II', data, tramp[0] - vmaddr + fileoff) != (0xDAC143E0, 0xD61F0000):
++        sys.exit('no nmb_pac_jump_xN, and nmb_pac_call_xN destroys x16: jump tables would break')
++    jump = tramp
++if sorted(jump) != list(range(30)):
++    sys.exit('jump helpers missing: %s' % sorted(set(range(30)) - set(jump)))
+ counts = {'blr': 0, 'br': 0, 'x30': 0}
+ for address, size, index, name in symbols:
+     if index not in files or not lo <= address < hi:
+@@ -66,7 +77,7 @@
+         if reg == 30:
+             counts['x30'] += 1
+             continue
+-        delta = (tramp[reg] - pc) >> 2
++        delta = ((tramp if kind == 'blr' else jump)[reg] - pc) >> 2
+         if not -(1 << 25) <= delta < (1 << 25):
+             sys.exit('trampoline out of branch range at %#x' % pc)
+         struct.pack_into('<I', data, off, (0x94000000 if kind == 'blr' else 0x14000000) | (delta & 0x3FFFFFF))

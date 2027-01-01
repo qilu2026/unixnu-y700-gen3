@@ -1,0 +1,733 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Reading the clock as Mesa's turnip does (tu_CmdWriteTimestamp2; MIT), registers from a6xx.xml (MIT).
+
+For looking for faults, both off by default; without them machine code and packets are the same as before.
+NATIVE_METAL_WATCH=1: shaders leave out writes and atomics below 4 GB, where nothing of ours lies, and note function, address and count; packets
+with a write address there, or with a target or private memory that is used but has no address, are named; so are buffers a function uses that
+were never set, and functions with private memory. 2: reads as well. Shaders are translated anew, so programs start slower.
+NATIVE_METAL_PROFILE=1: GPU time of every pass, encoded call, dispatch and copy in jobs of 8 ms and more, and where a job stopped that never ended.
+Both print names of functions, sizes and numbers, nothing of what is in a program's shaders or data.
+
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 851d1bd..e62cc15 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -464,6 +464,72 @@ uint64_t indirect_tree_size(nir_shader *nir, uint32_t max_length) {
+     return n;
+ }
+ 
++// NATIVE_METAL_WATCH=1 (or 2: loads too): where a program would write to an address below 4 GB, where nothing ever lies, it leaves that out and
++// notes who it was and the address: uint[4] {number of the program, which access of it, low half of the address, 1 write 2 atomic 3 read}
++// at watch_va + 16 * (1 + n), n counted in the first word.
++uint64_t g_watch_va = 0;
++uint32_t g_watch_program = 0;
++bool g_watch_loads = false;
++
++// ldp and stp (ir3-cat6.xml: category in bits 61-63, operation in bits 54-58) in a shader of which the driver would believe that it needs no
++// memory of its own: they would go to address 0 + place of the thread.
++void watch_private_memory(const std::vector<uint8_t> &code, uint32_t bytes, const char *name) {
++    uint32_t uses = 0;
++    for (size_t i = 0; i + 8u <= code.size(); i += 8u) {
++        uint32_t high;
++        std::memcpy(&high, code.data() + i + 4u, 4);
++        const uint32_t op = (high >> 22) & 0x1fu;
++        if ((high >> 29) == 6u && (op == 2u || op == 5u)) ++uses;
++    }
++    if (uses != 0u) std::fprintf(stderr, "[NM-AIR] watch: %s: %u uses of private memory, %u bytes a thread%s\n", name, uses, bytes, bytes == 0u ? " WRONG: NONE RESERVED" : "");
++}
++constexpr uint32_t kWatchNotes = 1023u;
++
++void watch_low_addresses(nir_shader *nir) {
++    nir_foreach_function_impl (impl, nir) {
++        std::vector<nir_intrinsic_instr *> found;
++        nir_foreach_block (block, impl) {
++            nir_foreach_instr (instr, block) {
++                if (instr->type != nir_instr_type_intrinsic) continue;
++                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                const nir_intrinsic_op op = intr->intrinsic;
++                if (op == nir_intrinsic_store_global || op == nir_intrinsic_global_atomic || op == nir_intrinsic_global_atomic_swap ||
++                    (g_watch_loads && op == nir_intrinsic_load_global)) found.push_back(intr);
++            }
++        }
++        uint32_t which = 0;
++        for (nir_intrinsic_instr *intr : found) {
++            const bool store = intr->intrinsic == nir_intrinsic_store_global, load = intr->intrinsic == nir_intrinsic_load_global;
++            nir_def *address = intr->src[store ? 1 : 0].ssa;
++            nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
++            nir_if *low = nir_push_if(&b, nir_ieq_imm(&b, nir_unpack_64_2x32_split_y(&b, address), 0));
++            struct _nir_global_atomic_indices count{};
++            count.atomic_op = nir_atomic_op_iadd;
++            nir_def *n = _nir_build_global_atomic(&b, 32, nir_imm_int64(&b, static_cast<int64_t>(g_watch_va)), nir_imm_int(&b, 1), count);
++            nir_if *room = nir_push_if(&b, nir_ult_imm(&b, n, kWatchNotes));
++            struct _nir_store_global_indices note{};
++            note.align_mul = 16u;
++            note.write_mask = 0xfu;
++            _nir_build_store_global(&b, nir_vec4(&b, nir_imm_int(&b, static_cast<int>(g_watch_program)), nir_imm_int(&b, static_cast<int>(which++)),
++                                                 nir_unpack_64_2x32_split_x(&b, address), nir_imm_int(&b, store ? 1 : load ? 3 : 2)),
++                                    nir_iadd(&b, nir_imm_int64(&b, static_cast<int64_t>(g_watch_va + 16u)), nir_u2u64(&b, nir_imul_imm(&b, n, 16))), note);
++            nir_pop_if(&b, room);
++            nir_def *nothing = store ? nullptr : nir_imm_zero(&b, intr->def.num_components, intr->def.bit_size);
++            nir_push_else(&b, low);
++            nir_instr_remove(&intr->instr);
++            nir_builder_instr_insert(&b, &intr->instr);
++            nir_pop_if(&b, low);
++            if (store) continue;
++            nir_def *either = nir_if_phi(&b, nothing, &intr->def);
++            nir_foreach_use_including_if_safe (use, &intr->def) {
++                if (!nir_src_is_if(use) && nir_src_use_instr(use) == nir_def_instr(either)) continue;
++                nir_src_rewrite(use, either);
++            }
++        }
++        nir_progress(!found.empty(), impl, nir_metadata_none);
++    }
++}
++
+ // Whether a ray may ask for curves, now that everything that can be known is (kRayCurvesAsked).
+ bool still_asks_curves(nir_shader *nir) {
+     nir_foreach_function_impl (impl, nir) {
+@@ -852,6 +918,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+ #ifndef NDEBUG
+     nir_validate_shader(nir, "air-to-nir raw");
+ #endif
++    if (g_watch_va != 0u) watch_low_addresses(nir);
+     std::string budget_err;
+     if (!run_frontend_nir_passes(nir, budget_err, res.meta.ray_levels)) {
+         ralloc_free(nir);
+@@ -1119,6 +1186,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     refl.branchstack = ir3_shader_branchstack_hw(v);
+     refl.shared_size_bytes = v->shared_size;
+     refl.pvtmem_size_bytes = v->pvtmem_size;
++    if (g_watch_va != 0u) watch_private_memory(res.ir3_bytes, v->pvtmem_size, entry.func_name.c_str());
+     refl.subgroup_size = v->info.subgroup_size;
+     refl.max_waves = v->info.max_waves;
+     refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
+@@ -1503,3 +1571,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+ }
+ 
+ } // namespace nm::air
++
++#ifdef NM_AIR_HAS_MESA
++// Before each compile, by the one who holds the compiler (NATIVE_METAL_WATCH).
++extern "C" void nm_air_watch(uint64_t notes_va, uint32_t program, int loads) {
++    nm::air::g_watch_va = notes_va;
++    nm::air::g_watch_program = program;
++    nm::air::g_watch_loads = loads != 0;
++}
++#endif
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 694fdaf..87346c8 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -4,6 +4,7 @@
+ #include "pm4_a740/ib_writer.hpp"
+ #include "pm4_a740/pm4_a740_cabi.h"
+ #include "pm4_a740/ubwc_a740.h"
++#include "watch.hpp"
+ 
+ #include <atomic>
+ #include <bit>
+@@ -580,6 +581,53 @@ void append_rd_section(std::vector<uint8_t> &out, uint32_t type, const void *dat
+ 
+ } // namespace
+ 
++// NATIVE_METAL_PROFILE: what begins with this command, if anything does.
++static NmEmitStatus mark_piece(watch::Marks &marks, IbWriter &writer, const NmCommandRecord *commands, uint32_t count, uint32_t ci, const uint8_t *payloads) {
++    const NmCommandRecord &c = commands[ci];
++    const auto lo = [](uint64_t v) { return static_cast<uint32_t>(v); };
++    const auto hi = [](uint64_t v) { return static_cast<uint32_t>(v >> 32); };
++    watch::Piece p;
++    switch (c.opcode) {
++        case NM_CMD_BEGIN_PASS: {
++            p.what = watch::What::Pass;
++            if (c.payload_bytes >= sizeof(NmRenderPassBeginPayload)) {
++                NmRenderPassBeginPayload rp{};
++                std::memcpy(&rp, payloads + c.payload_offset, sizeof(rp));
++                p.a = rp.render_width; p.b = rp.render_height; p.c = rp.color_count; p.d = rp.has_depth_stencil ? 1u : 0u;
++            }
++            for (uint32_t j = ci + 1u; j < count && commands[j].opcode != NM_CMD_END_PASS; ++j) {
++                const NmCommandRecord &d = commands[j];
++                if (d.opcode == NM_CMD_DRAW_PRIMITIVES) p.vertices += static_cast<uint64_t>(hi(d.inline_args[1])) * lo(d.inline_args[2]);
++                else if (d.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) p.vertices += static_cast<uint64_t>(lo(d.inline_args[2])) * hi(d.inline_args[2]);
++                else if (d.opcode != NM_CMD_DRAW_PRIMITIVES_INDIRECT && d.opcode != NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) continue;
++                ++p.draws;
++            }
++            break;
++        }
++        case NM_CMD_DRAW_PRIMITIVES_INDIRECT: // encoded commands: a piece of their own, with what follows them in the pass
++            if (!writer.in_pass() || hi(c.inline_args[2]) == 0u) return NM_EMIT_OK;
++            p.what = watch::What::Calls;
++            p.a = hi(c.inline_args[1]);
++            break;
++        case NM_CMD_DISPATCH_COMPUTE:
++            p.what = watch::What::Dispatch;
++            p.a = lo(c.inline_args[0]) * lo(c.inline_args[2]); p.b = hi(c.inline_args[0]) * hi(c.inline_args[2]); p.c = lo(c.inline_args[1]) * lo(c.inline_args[3]);
++            p.program = writer.compute_state().shader_va;
++            break;
++        case NM_CMD_DISPATCH_COMPUTE_INDIRECT:
++            p.what = watch::What::DispatchIndirect;
++            p.program = writer.compute_state().shader_va;
++            break;
++        case NM_CMD_BLIT_FILL_BUFFER: case NM_CMD_BLIT_COPY_BUFFER: case NM_CMD_BLIT_CLEAR_TEXTURE: case NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE:
++        case NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER: case NM_CMD_BLIT_COPY_TEXTURE: case NM_CMD_BLIT_GENERATE_MIPMAPS:
++            p.what = watch::What::Copy;
++            p.a = c.opcode;
++            break;
++        default: return NM_EMIT_OK;
++    }
++    return marks.put(writer, p);
++}
++
+ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t batch_len,
+                                             uint64_t expected_as_generation, const IbLimits &limits,
+                                             int verify_checksum, SegmentedBatch &out) {
+@@ -1831,8 +1879,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+ 
+     bool batch_runs_slots = false;
+     for (uint32_t c = 0; c < hdr.command_count && !batch_runs_slots; ++c) batch_runs_slots = commands[c].opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT && (commands[c].inline_args[2] >> 32) != 0ULL;
++    watch::Marks marks; // only with NATIVE_METAL_PROFILE=1
+     for (uint32_t ci = 0; ci < hdr.command_count; ++ci) {
+         const auto &cmd = commands[ci];
++        if (marks.on()) {
++            st = mark_piece(marks, writer, commands, hdr.command_count, ci, batch_bytes + hdr.payload_offset);
++            if (st != NM_EMIT_OK) return st;
++        }
+         g_pm4_last_ci = ci;
+         g_pm4_last_op = cmd.opcode;
+         g_pm4_last_tag = "cmd";
+@@ -6653,6 +6706,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+ 
+     st = ensure_sysmem_ccu_mode();
+     if (st != NM_EMIT_OK) return st;
++    if (marks.on()) {
++        st = marks.put(writer, watch::Piece{});
++        if (st != NM_EMIT_OK) return st;
++        marks.done();
++    }
+     st = writer.finish(out);
+     if (st == NM_EMIT_OK) {
+         if (batch_gmem_emitted > 0ULL) {
+@@ -6927,6 +6985,10 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
+             trim_tls_emit_batch(batch);
+             return st;
+         }
++        if (nm::pm4::watch::addresses()) {
++            nm::pm4::watch::scan(batch.words.data(), static_cast<uint32_t>(batch.words.size()), "main");
++            nm::pm4::watch::scan(batch.ib2_words.data(), static_cast<uint32_t>(batch.ib2_words.size()), "second level");
++        }
+ 
+         const bool skip_reloc_tables =
+             config && ((config->flags & NM_PM4_EMIT_FLAG_NO_RELOC_TABLES) != 0u);
+@@ -7045,6 +7107,21 @@ void nm_pm4_a740_release_borrowed(void) {
+     }
+ }
+ 
++// NATIVE_METAL_PROFILE: where the clock is written to; the driver keeps this memory for ever.
++int nm_pm4_a740_profile_wants_memory(void) { return nm::pm4::watch::profile() && !nm::pm4::watch::state().times ? 1 : 0; }
++void nm_pm4_a740_profile_memory(uint64_t va, void *cpu, uint32_t bytes) {
++    auto &s = nm::pm4::watch::state();
++    const std::lock_guard<std::mutex> g(s.lock);
++    s.va = va;
++    s.times = static_cast<volatile uint64_t *>(cpu);
++    s.slots = bytes / 8u;
++}
++void nm_pm4_a740_profile_program(uint64_t va, const char *name) {
++    auto &s = nm::pm4::watch::state();
++    const std::lock_guard<std::mutex> g(s.lock);
++    s.programs[va] = name ? name : "";
++}
++
+ const char *nm_pm4_a740_last_error_detail(void) {
+     return g_pm4_err_detail;
+ }
+@@ -7123,6 +7200,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+             *out_word_count = cnt;
+             return NM_EMIT_ERR_OUT_OF_CAPACITY;
+         }
++        if (nm::pm4::watch::addresses()) nm::pm4::watch::scan(batch.words.data(), cnt, "state of a pipeline", true);
+         std::memcpy(out_words, batch.words.data(), static_cast<size_t>(cnt) * sizeof(uint32_t));
+         *out_word_count = cnt;
+         return NM_EMIT_OK;
+diff --git a/cpp/pm4-a740/src/watch.hpp b/cpp/pm4-a740/src/watch.hpp
+new file mode 100644
+index 0000000..bb9079b
+--- /dev/null
++++ b/cpp/pm4-a740/src/watch.hpp
+@@ -0,0 +1,279 @@
++// SPDX-License-Identifier: MIT
++// watch.hpp - looking at our own packets, for finding faults. Off unless asked for, and then nothing else changes for the others:
++//   NATIVE_METAL_PROFILE=1  the time of every pass, dispatch and copy, and where a job stopped that never ended
++//   NATIVE_METAL_WATCH=1    write addresses in packets that cannot be right (everything this driver uses lies above 4 GB)
++// It says what the driver was asked to do (sizes, counts, formats), nothing of what is in a program's shaders or data.
++//
++// Mesa 26.2.0-devel (85fda3b): the clock is read as in tu_CmdWriteTimestamp2 (wait for idle, CP_REG_TO_MEM of CP_ALWAYS_ON_COUNTER, 19.2 MHz);
++// registers with type "waddress" in a6xx.xml (MIT).
++#pragma once
++#include <algorithm>
++#include <atomic>
++#include <cstdarg>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <time.h>
++#include <unistd.h>
++#include <unordered_map>
++#include <vector>
++
++namespace nm::pm4::watch {
++
++inline bool asked(const char *name) { const char *e = std::getenv(name); return e && e[0] && e[0] != '0'; }
++inline bool profile() { static const bool on = asked("NATIVE_METAL_PROFILE"); return on; }
++inline bool addresses() { static const bool on = asked("NATIVE_METAL_WATCH"); return on; }
++
++inline void say(const char *format, ...) {
++    static std::atomic<uint32_t> bytes{0};
++    if (bytes.load(std::memory_order_relaxed) > 2000000u) return;
++    char line[2048];
++    va_list a; va_start(a, format);
++    const int n = std::vsnprintf(line, sizeof(line), format, a);
++    va_end(a);
++    if (n <= 0) return;
++    bytes.fetch_add(static_cast<uint32_t>(n), std::memory_order_relaxed);
++    std::fprintf(stderr, "[NM-V2 pid=%d] %s\n", static_cast<int>(getpid()), line);
++}
++
++enum class What : uint8_t { Pass, Draws, Calls, Dispatch, DispatchIndirect, Copy, End };
++struct Piece {
++    What what = What::End;
++    uint32_t a = 0, b = 0, c = 0, d = 0; // Pass: width, height, colours, depth; Dispatch: threads; Calls: commands; Copy: opcode
++    uint64_t program = 0;
++    uint32_t draws = 0;
++    uint64_t vertices = 0;
++    uint32_t slot = 0;
++};
++struct Job {
++    uint64_t number = 0;
++    double at = 0, before = 0;
++    std::vector<Piece> pieces;
++    bool said = false;
++};
++
++struct State {
++    std::mutex lock;
++    volatile uint64_t *times = nullptr;
++    uint64_t va = 0;
++    uint32_t slots = 0, next = 0;
++    uint64_t jobs = 0;
++    double last = 0;
++    std::vector<Job> waiting;
++    std::unordered_map<uint64_t, std::string> programs;
++};
++inline State &state() { static State *s = new State; return *s; }
++inline double now() { return static_cast<double>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) * 1e-9; }
++
++inline std::string name(const State &s, const Piece &p) {
++    char t[256];
++    switch (p.what) {
++        case What::Pass: std::snprintf(t, sizeof(t), "pass %ux%u colours %u%s", p.a, p.b, p.c, p.d ? " depth" : ""); break;
++        case What::Draws: std::snprintf(t, sizeof(t), " draws"); break;
++        case What::Calls: std::snprintf(t, sizeof(t), " encoded commands of %u", p.a); break;
++        case What::Dispatch: std::snprintf(t, sizeof(t), "dispatch %ux%ux%u", p.a, p.b, p.c); break;
++        case What::DispatchIndirect: std::snprintf(t, sizeof(t), "dispatch indirect"); break;
++        case What::Copy: std::snprintf(t, sizeof(t), "copy %u", p.a); break;
++        default: std::snprintf(t, sizeof(t), "end"); break;
++    }
++    std::string r = t;
++    if (p.draws) { std::snprintf(t, sizeof(t), " (%u draws, %llu vertices)", p.draws, static_cast<unsigned long long>(p.vertices)); r += t; }
++    if (p.program) {
++        const auto it = s.programs.find(p.program);
++        if (it != s.programs.end()) r += " " + it->second;
++        else { std::snprintf(t, sizeof(t), " program %llx", static_cast<unsigned long long>(p.program)); r += t; }
++    }
++    return r;
++}
++
++inline void tell(State &s, Job &j) {
++    const uint32_t n = static_cast<uint32_t>(j.pieces.size());
++    const auto ms = [&](uint32_t i, uint32_t k) { return static_cast<double>(s.times[j.pieces[k].slot] - s.times[j.pieces[i].slot]) / 19200.0; };
++    const double total = ms(0, n - 1u);
++    struct Sum { double ms = 0, longest = 0; uint32_t count = 0; };
++    std::vector<std::pair<std::string, Sum>> sums; // the same kind of work of the same program: one entry
++    std::unordered_map<std::string, size_t> where;
++    for (uint32_t i = 0; i + 1u < n; ++i) {
++        const std::string key = name(s, j.pieces[i]);
++        auto [it, fresh] = where.emplace(key, sums.size());
++        if (fresh) sums.push_back({key, {}});
++        Sum &x = sums[it->second].second;
++        const double t = ms(i, i + 1u);
++        x.ms += t; x.longest = std::max(x.longest, t); ++x.count;
++    }
++    const uint32_t kinds = static_cast<uint32_t>(sums.size());
++    std::stable_sort(sums.begin(), sums.end(), [](const auto &a, const auto &b) { return a.second.ms > b.second.ms; });
++    say("profile: job %llu, %.1f ms in %u pieces, made %.0f ms after the one before", static_cast<unsigned long long>(j.number), total, n - 1u, j.before * 1e3);
++    double shown = 0;
++    for (uint32_t i = 0; i < std::min(kinds, 14u) && sums[i].second.ms >= std::max(total * 0.004, 0.05); ++i) {
++        const auto &[k, x] = sums[i];
++        shown += x.ms;
++        say("profile:   %8.2f ms  %5u x  longest %7.2f  %s", x.ms, x.count, x.longest, k.c_str());
++    }
++    say("profile:   %8.2f ms  the rest", total - shown);
++}
++
++// Looks twice a second at what has ended.
++inline void look() {
++    State &s = state();
++    uint32_t told = 0;
++    for (;;) {
++        usleep(500000);
++        const std::lock_guard<std::mutex> g(s.lock);
++        for (size_t i = 0; i < s.waiting.size();) {
++            Job &j = s.waiting[i];
++            if (s.times[j.pieces.back().slot] != 0) {
++                const double total = static_cast<double>(s.times[j.pieces.back().slot] - s.times[j.pieces.front().slot]) / 19200.0;
++                if (j.number <= 8u || (total >= 8.0 && told < 1500u)) { tell(s, j); ++told; }
++                s.waiting.erase(s.waiting.begin() + static_cast<std::ptrdiff_t>(i));
++                continue;
++            }
++            if (!j.said && now() - j.at > 6.0) {
++                size_t k = 0;
++                while (k < j.pieces.size() && s.times[j.pieces[k].slot] != 0) ++k;
++                if (k == 0) say("profile: job %llu never began (6 s)", static_cast<unsigned long long>(j.number));
++                else say("profile: job %llu did not end: stopped in piece %zu of %zu, after %.1f ms: %s", static_cast<unsigned long long>(j.number), k, j.pieces.size() - 1u,
++                         static_cast<double>(s.times[j.pieces[k - 1u].slot] - s.times[j.pieces[0].slot]) / 19200.0, name(s, j.pieces[k - 1u]).c_str());
++                j.said = true;
++            }
++            if (j.said && now() - j.at > 60.0) { s.waiting.erase(s.waiting.begin() + static_cast<std::ptrdiff_t>(i)); continue; }
++            ++i;
++        }
++    }
++}
++
++// The packets of one batch while they are written.
++class Marks {
++public:
++    Marks() : on_(profile() && state().times) {}
++    bool on() const { return on_; }
++    template <typename Writer>
++    NmEmitStatus put(Writer &writer, const Piece &piece) {
++        if (!on_) return NM_EMIT_OK;
++        State &s = state();
++        Piece p = piece;
++        {
++            const std::lock_guard<std::mutex> g(s.lock);
++            p.slot = s.next;
++            s.next = (s.next + 1u) % s.slots;
++            s.times[p.slot] = 0;
++        }
++        NmEmitStatus st = writer.ensure_budget(8, 0, 0, 0);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++        const uint64_t at = s.va + p.slot * 8ull;
++        const auto what = CP_REG_TO_MEM_0(.reg = REG_A6XX_CP_ALWAYS_ON_COUNTER, .cnt = 2, ._64b = true, );
++        const uint32_t w[3] = {static_cast<uint32_t>(what.value), static_cast<uint32_t>(at), static_cast<uint32_t>(at >> 32)};
++        st = writer.emit_pkt7(CP_REG_TO_MEM, w, 3);
++        if (st == NM_EMIT_OK) pieces_.push_back(p);
++        return st;
++    }
++    Piece *last() { return pieces_.empty() ? nullptr : &pieces_.back(); }
++    void done() {
++        if (!on_ || pieces_.size() < 2u) return;
++        State &s = state();
++        const std::lock_guard<std::mutex> g(s.lock);
++        Job j;
++        j.number = ++s.jobs;
++        j.at = now();
++        j.before = s.last > 0 ? j.at - s.last : 0;
++        s.last = j.at;
++        j.pieces = std::move(pieces_);
++        s.waiting.push_back(std::move(j));
++        static std::once_flag once;
++        std::call_once(once, [] { std::thread(look).detach(); });
++    }
++
++private:
++    bool on_;
++    std::vector<Piece> pieces_;
++};
++
++// Low addresses that something would be written to.
++struct Place { uint32_t reg; const char *name; };
++constexpr Place kPlaces[] = {
++    {0x0c03, "VSC_SIZE_BASE"}, {0x0c30, "VSC_PIPE_DATA_PRIM_BASE"}, {0x0c34, "VSC_PIPE_DATA_DRAW_BASE"}, {0x80f8, "GRAS_QUALITY_BUFFER_BASE"},
++    {0x8103, "GRAS_LRZ_BUFFER_BASE"}, {0x8106, "GRAS_LRZ_FAST_CLEAR_BUFFER_BASE"},
++    {0x8825, "RB_MRT_0_BASE"}, {0x882d, "RB_MRT_1_BASE"}, {0x8835, "RB_MRT_2_BASE"}, {0x883d, "RB_MRT_3_BASE"},
++    {0x8845, "RB_MRT_4_BASE"}, {0x884d, "RB_MRT_5_BASE"}, {0x8855, "RB_MRT_6_BASE"}, {0x885d, "RB_MRT_7_BASE"},
++    {0x8875, "RB_DEPTH_BUFFER_BASE"}, {0x8884, "RB_STENCIL_BUFFER_BASE"}, {0x88d8, "RB_RESOLVE_SYSTEM_BUFFER_BASE"}, {0x88dc, "RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE"},
++    {0x8900, "RB_DEPTH_FLAG_BUFFER_BASE"}, {0x8903, "RB_COLOR_FLAG_0"}, {0x8906, "RB_COLOR_FLAG_1"}, {0x8909, "RB_COLOR_FLAG_2"}, {0x890c, "RB_COLOR_FLAG_3"},
++    {0x890f, "RB_COLOR_FLAG_4"}, {0x8912, "RB_COLOR_FLAG_5"}, {0x8915, "RB_COLOR_FLAG_6"}, {0x8918, "RB_COLOR_FLAG_7"}, {0x8927, "RB_SAMPLE_COUNTER_BASE"},
++    {0x8c18, "RB_A2D_DEST_BUFFER_BASE"}, {0x8c1b, "RB_A2D_DEST_BUFFER_BASE_1"}, {0x8c1e, "RB_A2D_DEST_BUFFER_BASE_2"}, {0x8c20, "RB_A2D_DEST_FLAG_BUFFER_BASE"},
++    {0x9218, "VPC_SO_QUERY_BASE"}, {0x9810, "PC_TESS_BASE"}, {0xa81f, "SP_VS_PVT_MEM_BASE"}, {0xa986, "SP_PS_PVT_MEM_BASE"}, {0xa9b7, "SP_CS_PVT_MEM_BASE"},
++};
++
++// Bases that must not be 0 while the register beside them says that they are used.
++struct Used { uint32_t info, mask, base; const char *name; };
++constexpr Used kUsed[] = {
++    {0x8822, 0xff, 0x8825, "RB_MRT_0_BASE"}, {0x882a, 0xff, 0x882d, "RB_MRT_1_BASE"}, {0x8832, 0xff, 0x8835, "RB_MRT_2_BASE"}, {0x883a, 0xff, 0x883d, "RB_MRT_3_BASE"},
++    {0x8842, 0xff, 0x8845, "RB_MRT_4_BASE"}, {0x884a, 0xff, 0x884d, "RB_MRT_5_BASE"}, {0x8852, 0xff, 0x8855, "RB_MRT_6_BASE"}, {0x885a, 0xff, 0x885d, "RB_MRT_7_BASE"},
++    {0x8872, 0x07, 0x8875, "RB_DEPTH_BUFFER_BASE"}, {0x8881, 0x01, 0x8884, "RB_STENCIL_BUFFER_BASE"}, {0x8100, 0x01, 0x8103, "GRAS_LRZ_BUFFER_BASE"},
++    {0xa81e, 0xff, 0xa81f, "SP_VS_PVT_MEM_BASE"}, {0xa985, 0xff, 0xa986, "SP_PS_PVT_MEM_BASE"}, {0xa9b6, 0xff, 0xa9b7, "SP_CS_PVT_MEM_BASE"},
++};
++constexpr uint32_t kUsedCount = sizeof(kUsed) / sizeof(kUsed[0]);
++
++// state: packets without a draw of their own, whose registers belong together (the state of a pipeline).
++inline void scan(const uint32_t *w, uint32_t n, const char *which, bool state = false) {
++    static std::mutex lock;
++    static std::unordered_map<std::string, uint32_t> seen;
++    const std::lock_guard<std::mutex> g(lock);
++    const auto wrong = [&](const char *what, uint32_t lo, uint32_t hi, uint32_t at) {
++        const uint32_t times = ++seen[std::string(what) + (lo ? "+" : "")];
++        if (times <= 3u || times == 100u || times == 10000u) say("watch: %s has the address %08x%08x (word %u of %u, %s), %u times", what, hi, lo, at, n, which, times);
++    };
++    uint32_t info[kUsedCount] = {}, set[kUsedCount] = {}; // set: 1 the base is known to be 0, 2 it is known and is not
++    const auto work = [&](uint32_t at) {
++        for (uint32_t k = 0; k < kUsedCount; ++k) {
++            if ((info[k] & kUsed[k].mask) != 0u && set[k] == 1u) wrong(kUsed[k].name, 0u, 0u, at);
++        }
++    };
++    const auto one = [&](uint32_t reg, uint32_t value) {
++        for (uint32_t k = 0; k < kUsedCount; ++k) {
++            if (reg == kUsed[k].info) info[k] = value;
++            else if (reg == kUsed[k].base) set[k] = value != 0u ? 2u : (set[k] == 2u ? 2u : 1u);
++            else if (reg == kUsed[k].base + 1u) set[k] = value != 0u ? 2u : set[k];
++        }
++    };
++    for (uint32_t i = 0; i < n;) {
++        const uint32_t h = w[i];
++        if ((h >> 28) == 4u) {
++            const uint32_t reg = (h >> 8) & 0x3ffffu, count = h & 0x7fu;
++            for (uint32_t k = 0; k < count && i + 1u + k < n; ++k) {
++                for (uint32_t u = 0; u < kUsedCount; ++u) if (reg + k == kUsed[u].base) set[u] = 0u; // a new address begins
++                one(reg + k, w[i + 1u + k]);
++            }
++            for (const Place &p : kPlaces) {
++                if (p.reg < reg || p.reg + 1u >= reg + count || i + 2u + p.reg - reg >= n) continue;
++                const uint32_t lo = w[i + 1u + p.reg - reg], hi = w[i + 2u + p.reg - reg];
++                if (hi == 0u && lo != 0u) wrong(p.name, lo, hi, i);
++            }
++            i += 1u + count;
++        } else if ((h >> 28) == 7u) {
++            const uint32_t op = (h >> 16) & 0x7fu, count = h & 0x3fffu;
++            uint32_t at = 0;
++            if (op == 0x5cu || op == 0x5du) { // CP_CONTEXT_REG_BUNCH, _BUNCH2: pairs of register and value
++                for (uint32_t k = op == 0x5cu ? 1u : 2u; k + 1u <= count && i + k + 1u < n; k += 2u) one(w[i + k] & 0x3ffffu, w[i + k + 1u]);
++            }
++            if (op == 0x38u || op == 0x2au || op == 0x33u || op == 0x41u || op == 0x2cu || op == 0x3fu) work(i); // draws, dispatches, blits, calls
++            if ((op == 0x46u && count >= 3u) || op == 0x3eu || op == 0x73u) at = 2u; // CP_EVENT_WRITE, CP_REG_TO_MEM, CP_MEM_TO_MEM
++            if (op == 0x3du) at = 1u;                                                // CP_MEM_WRITE
++            if (at && count > at && i + at + 1u < n && w[i + at + 1u] == 0u) {
++                char t[32];
++                std::snprintf(t, sizeof(t), "packet %02x", op);
++                wrong(t, w[i + at], 0u, i);
++            }
++            i += 1u + count;
++        } else {
++            ++i;
++        }
++    }
++    if (state) work(n);
++}
++
++} // namespace nm::pm4::watch
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 44f5acb..e5e227a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1119,9 +1119,19 @@ static os_log_t nm_v2_os_log(void) {
+     return sLog;
+ }
+ 
++#include "Watch.inc"
++
+ static void nm_v2_oslog_err(const char *fmt, ...) {
+     static std::atomic<uint32_t> sOsLogCount{0};
+     const uint32_t seq = sOsLogCount.fetch_add(1u, std::memory_order_relaxed);
++    if (nm_v2_watch() && fmt) {
++        char text[512];
++        va_list wp;
++        va_start(wp, fmt);
++        vsnprintf(text, sizeof(text), fmt, wp);
++        va_end(wp);
++        nm_v2_watch_say("driver: %s", text);
++    }
+     if (seq >= 96u || !fmt) return;
+     char msg[512];
+     va_list ap;
+@@ -15977,7 +15987,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         bool haveKey = false;
+         bool cacheHit = false;
+         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+-        if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir)) {
++        if (!captureDebug && !nm_v2_watch() && (cacheDir || sysCacheDir || seedPack || seedDir)) {
+             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
+                 haveKey = true;
+             }
+@@ -16053,6 +16063,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                     }
+                     if (st->_airCompiler) {
+                         st->_airCompilerLastUseNs = nm_v2_uptime_ns();
++                        nm_v2_watch_translation(req.function_name, fn->_functionType);
+                         ast = nm_air_compile(st->_airCompiler, &req, &compiled);
+                         st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+                         if (!st->_airCompilerTeardownPending) {
+@@ -16090,6 +16101,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 }
+                 if (st->_airCompiler) {
+                     st->_airCompilerLastUseNs = nm_v2_uptime_ns();
++                    nm_v2_watch_translation(req.function_name, fn->_functionType);
+                     ast = nm_air_compile(st->_airCompiler, &req, &compiled);
+                     st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+                     if (!st->_airCompilerTeardownPending) {
+@@ -26163,6 +26175,9 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+     }
+ 
+     const uint32_t csReflBufMask = nm_v2_disable_bindless_skip() ? 0xFFFFFFFFu : _pipeline->_usedBufSlotMask;
++    if (nm_v2_watch() && _pipeline->_hasBindingReflection) {
++        nm_v2_watch_unbound("kernel", (__bridge const void *)_pipeline, _pipeline->_function->_name, _pipeline->_usedBufSlotMask, _csBufMask, _pipeline->_rwBufSlotMask);
++    }
+     const BOOL needCsBindless =
+         nm_v2_disable_bindless_skip() || _csBindlessDirty || !_csHasEmittedBindless || _cachedCsHasBoundTex ||
+         ((_csDirtyBufMask & csReflBufMask) != 0u);
+@@ -28274,6 +28289,10 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+         ? 0xFFFFFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedBufSlotMask : _pipeline->_usedBufSlotMask);
+     const BOOL needVsBindless = nm_v2_disable_bindless_skip() || _vsBindlessDirty || !_hasEmittedVsBindless || ((_vsDirtyBufMask & vsReflBufMask) != 0u);
+     const BOOL needFsBindless = nm_v2_disable_bindless_skip() || _fsBindlessDirty || !_hasEmittedFsBindless || ((_fsDirtyBufMask & fsReflBufMask) != 0u);
++    if (nm_v2_watch() && _pipeline->_fsUsesDescSet1) {
++        nm_v2_watch_unbound("vertex", (__bridge const void *)_pipeline, _pipeline->_label, _pipeline->_vsUsedBufSlotMask, _vsBufMask, 0u);
++        nm_v2_watch_unbound("fragment", (__bridge const void *)_pipeline, _pipeline->_label, _pipeline->_fsUsedBufSlotMask, _fsBufMask, 0u);
++    }
+     BOOL preparedVsBindless = NO;
+     BOOL preparedFsBindless = NO;
+     if (needVsBindless || needFsBindless) {
+@@ -34935,6 +34954,12 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+     pso->_function = fn;
+     pso->_linkedFunctions = [resolvedLinked copy];
+     pso->_shaderRes = shaderInfo;
++    if (nm_v2_profile()) {
++        char what[256];
++        snprintf(what, sizeof(what), "%s (%u bytes of code, %u registers, %u bytes private, at %llx)", fn->_name.UTF8String ?: "?", (unsigned)codeBytes, (unsigned)fn->_fullRegs,
++                 (unsigned)fn->_pvtmemSizeBytes, (unsigned long long)shaderInfo.gpu_va);
++        nm_pm4_a740_profile_program(shaderInfo.gpu_va, what);
++    }
+     pso->_shaderSlab = shaderSlab;
+     pso->_pvtmemBO = pvtBO;
+     pso->_pvtmemSizePerItem = pvtPerItem;
+@@ -36623,6 +36648,7 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
+                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+     nm_v2_fill_base_limits(deviceObj);
++    if (nm_v2_watch() || nm_v2_profile()) nm_v2_watch_begin((id<MTLDevice>)deviceObj);
+     return (NativeAdrenoMetalDevice *)deviceObj;
+ }
+ @end
+diff --git a/objc/NativeAdrenoMetalV2/Watch.inc b/objc/NativeAdrenoMetalV2/Watch.inc
+new file mode 100644
+index 0000000..7bd2088
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/Watch.inc
+@@ -0,0 +1,102 @@
++// SPDX-License-Identifier: MIT
++// Watch.inc - part of NativeAdrenoMetalV2.mm: finding faults and slow places with a program nobody may take apart. Nothing of it runs unless asked for.
++//   NATIVE_METAL_WATCH=1    each shader leaves out writes to addresses below 4 GB, where nothing lies, and notes them; the notes, the driver's own
++//                           messages (they go to the system's log otherwise) and buffers a shader names but the program never bound are printed.
++//                           Shaders are translated anew. 2: loads too.
++//   NATIVE_METAL_PROFILE=1  the GPU's time of every pass, dispatch and copy (cpp/pm4-a740/src/watch.hpp)
++// What is printed: names of functions, sizes, numbers of slots. Nothing of what is in a shader or a buffer.
++
++#include <mutex>
++#include <thread>
++#include <unordered_map>
++
++extern "C" int nm_pm4_a740_profile_wants_memory(void);
++extern "C" void nm_pm4_a740_profile_memory(uint64_t va, void *cpu, uint32_t bytes);
++extern "C" void nm_pm4_a740_profile_program(uint64_t va, const char *name);
++#if NM_V2_HAS_AIR_COMPILER
++extern "C" void nm_air_watch(uint64_t notes_va, uint32_t program, int loads);
++#endif
++
++static int nm_v2_watch(void) {
++    static const int on = []() { const char *e = getenv("NATIVE_METAL_WATCH"); return e ? atoi(e) : 0; }();
++    return on;
++}
++static BOOL nm_v2_profile(void) {
++    static const BOOL on = []() { const char *e = getenv("NATIVE_METAL_PROFILE"); return (BOOL)(e && e[0] && e[0] != '0'); }();
++    return on;
++}
++static void nm_v2_watch_say(const char *fmt, ...) {
++    static std::atomic<uint32_t> lines{0};
++    if (lines.fetch_add(1u, std::memory_order_relaxed) >= 4000u) return;
++    char msg[1024];
++    va_list ap;
++    va_start(ap, fmt);
++    vsnprintf(msg, sizeof(msg), fmt, ap);
++    va_end(ap);
++    fprintf(stderr, "[NM-V2 pid=%d] watch: %s\n", (int)getpid(), msg);
++}
++
++static id<MTLBuffer> sNMV2WatchNotes = nil, sNMV2ProfileTimes = nil;
++static std::mutex sNMV2WatchLock;
++static std::vector<std::string> sNMV2WatchPrograms; // by number, from 1 on
++
++// Once the first device is there.
++static void nm_v2_watch_begin(id<MTLDevice> device) {
++    if (nm_v2_profile() && nm_pm4_a740_profile_wants_memory()) {
++        sNMV2ProfileTimes = [device newBufferWithLength:1u << 20 options:MTLResourceStorageModeShared];
++        if (sNMV2ProfileTimes) nm_pm4_a740_profile_memory(sNMV2ProfileTimes.gpuAddress, sNMV2ProfileTimes.contents, 1u << 20);
++    }
++    if (!nm_v2_watch() || sNMV2WatchNotes) return;
++    sNMV2WatchNotes = [device newBufferWithLength:16384 options:MTLResourceStorageModeShared];
++    if (!sNMV2WatchNotes) return;
++    memset(sNMV2WatchNotes.contents, 0, 16384);
++    std::thread([] {
++        const volatile uint32_t *w = (const volatile uint32_t *)sNMV2WatchNotes.contents;
++        uint32_t told = 0;
++        std::unordered_map<uint64_t, uint32_t> seen;
++        for (;;) {
++            usleep(500000);
++            const uint32_t count = w[0], have = std::min(count, 1023u);
++            if (count == told) continue;
++            for (uint32_t i = std::min(told, 1023u); i < have; ++i) {
++                const volatile uint32_t *n = w + 4u * (1u + i);
++                if (n[0] == 0u) break; // not there yet
++                const uint32_t times = ++seen[((uint64_t)n[0] << 32) | (n[3] << 16) | n[1]];
++                std::string who = "?";
++                { std::lock_guard<std::mutex> g(sNMV2WatchLock); if (n[0] <= sNMV2WatchPrograms.size()) who = sNMV2WatchPrograms[n[0] - 1u]; }
++                if (times <= 4u) nm_v2_watch_say("%s: %s of address %08x (its access %u)", who.c_str(), n[3] == 1u ? "WRITE" : n[3] == 2u ? "ATOMIC" : "read", n[2], n[1]);
++            }
++            nm_v2_watch_say("%u accesses to low addresses so far", count);
++            told = count;
++        }
++    }).detach();
++}
++
++// Before each translation, with the compiler's lock held.
++static void nm_v2_watch_translation(const char *name, MTLFunctionType type) {
++#if NM_V2_HAS_AIR_COMPILER
++    if (!nm_v2_watch() || !sNMV2WatchNotes) return;
++    uint32_t number;
++    {
++        std::lock_guard<std::mutex> g(sNMV2WatchLock);
++        char t[256];
++        number = (uint32_t)sNMV2WatchPrograms.size() + 1u;
++        snprintf(t, sizeof(t), "translation %u, %s %s", number, type == MTLFunctionTypeKernel ? "kernel" : type == MTLFunctionTypeVertex ? "vertex" : type == MTLFunctionTypeFragment ? "fragment" : "function", name ? name : "?");
++        sNMV2WatchPrograms.push_back(t);
++    }
++    nm_air_watch(sNMV2WatchNotes.gpuAddress, number, nm_v2_watch() > 1);
++#endif
++}
++
++// Buffers that a function names and that are not bound when it runs: each case once.
++static void nm_v2_watch_unbound(const char *what, const void *pipeline, NSString *name, uint32_t named, uint32_t bound, uint32_t written) {
++    const uint32_t missing = named & ~bound;
++    if (missing == 0u || named == 0xFFFFFFFFu) return; // all bits: the driver does not know what is named
++    static std::mutex lock;
++    static std::unordered_map<uint64_t, uint32_t> seen;
++    {
++        std::lock_guard<std::mutex> g(lock);
++        if (++seen[((uint64_t)(uintptr_t)pipeline << 8) ^ missing ^ (uint64_t)what[0] << 56] != 1u) return;
++    }
++    nm_v2_watch_say("%s %s: buffers named %08x, not bound %08x, of these it may write %08x", what, name.UTF8String ?: "?", named, missing, missing & written);
++}

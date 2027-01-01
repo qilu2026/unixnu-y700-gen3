@@ -1,0 +1,249 @@
+SPDX-License-Identifier: MIT
+Written for this driver. For programs with ray tracing, and one fault for all. Needs 0031.
+
+An acceleration structure kept in a local struct beside buffers or textures, and read at a place known only at run time, ended with "address is
+not known (Selected: Selected or Selected)": the translator listed every pointer of the struct as a possible origin. A value whose type is a
+structure or a table of intersection functions is now always an address, in memory, in loops and in choices of any depth.
+Also, for every program: a struct with pointers that is copied from a place known only at run time lost them, and reads through the copy gave 0
+without an error. Seen only where the copy survives optimisation.
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 8468cc0..fb84f2d 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -673,11 +673,21 @@ private:
+     std::unordered_set<const AirModule *> initialized_mods_;
+     std::unordered_set<uint64_t> recorded_bindings_;
+ 
++    // A pointer to an acceleration structure or a table of intersection functions. Such a value is an address wherever it comes from (or none).
++    bool is_structure_type(uint32_t tid) const {
++        if (!cur_mod_ || tid >= cur_mod_->types.size()) return false;
++        const AirType &t = cur_mod_->types[tid];
++        if (t.kind != TypeKind::Pointer || t.is_opaque_ptr || t.elem_type >= cur_mod_->types.size()) return false;
++        const std::string &n = cur_mod_->types[t.elem_type].name;
++        return n.find("_acceleration_structure_t") != std::string::npos || n.find("_intersection_function_table_t") != std::string::npos;
++    }
++
+     bool ptr_base_matches_result_ptr_type(const PointerRef &base, uint32_t res_ptr_tid) const {
+         if (!cur_mod_ || res_ptr_tid >= cur_mod_->types.size()) return true;
+         const AirType &rt = cur_mod_->types[res_ptr_tid];
+         if (rt.kind != TypeKind::Pointer || rt.is_opaque_ptr) return true;
+         if (base.kind == PtrKind::Invalid || base.kind == PtrKind::PredicatedOff) return true;
++        if (is_structure_type(res_ptr_tid)) return base.kind == PtrKind::GlobalAddr;
+         const uint32_t etid = rt.elem_type;
+         if (etid >= cur_mod_->types.size()) return true;
+         const AirType &et = cur_mod_->types[etid];
+@@ -948,7 +958,8 @@ private:
+         return v;
+     }
+ 
+-    PointerRef load_local_ptr_slot(const LocalPtrSlot &lps, uint32_t ptid) {
++    // res_tid: the type that is wanted. Where a variable is written at a place known only at run time a slot lists the pointers of all places.
++    PointerRef load_local_ptr_slot(const LocalPtrSlot &lps, uint32_t ptid, uint32_t res_tid = UINT32_MAX) {
+         PointerRef p{};
+         p.pointee_tid = ptid;
+         if (lps.bases.empty()) {
+@@ -972,10 +983,23 @@ private:
+             }
+         }
+         const std::vector<PointerRef> &bases = with_va.empty() ? lps.bases : with_va;
++        std::vector<size_t> fit;
++        for (size_t k = 0; k < bases.size(); ++k) if (ptr_base_matches_result_ptr_type(bases[k], res_tid)) fit.push_back(k);
+         if (bases.size() == 1u) {
+             p = bases[0];
+             p.byte_offset = loaded_bo;
+             p.pointee_tid = ptid;
++        } else if (!fit.empty() && fit.size() < bases.size()) {
++            nir_def *bid = nir_load_var(&b_, lps.base_id_var);
++            p = bases[fit.back()];
++            p.pointee_tid = ptid;
++            p.byte_offset = loaded_bo;
++            for (size_t i = fit.size() - 1u; i-- > 0u;) {
++                PointerRef leaf = bases[fit[i]];
++                leaf.pointee_tid = ptid;
++                leaf.byte_offset = loaded_bo;
++                p = combine_selected_ptrs(nir_ieq_imm(&b_, bid, static_cast<int>(fit[i])), leaf, p, ptid);
++            }
+         } else {
+             nir_def *bid = nir_load_var(&b_, lps.base_id_var);
+             p = build_selected_ptr_tree_rec(bases, 0u, bases.size(), bid, loaded_bo, ptid);
+@@ -1002,11 +1026,12 @@ private:
+         if (!lps.bases.empty()) {
+             if (!resolve_ptr_base_id_rec(p, lps.bases, bid)) return false;
+         }
+-        nir_def *poff = p.byte_offset ? p.byte_offset : nir_imm_int(&b_, 0);
++        const bool whole_address = p.kind == PtrKind::GlobalAddr;
++        nir_def *poff = p.byte_offset && !whole_address ? p.byte_offset : nir_imm_int(&b_, 0);
+         nir_def *pnull = eval_ptr_null_flag_rec(p);
+         if (holds_an_address(lps)) {
+             if (!lps.va_var) lps.va_var = create_temp_var(glsl_uint64_t_type(), "lptr_va");
+-            nir_def *va = slot_base_va(p);
++            nir_def *va = whole_address ? effective_global_va(p) : slot_base_va(p);
+             nir_store_var(&b_, lps.va_var, cond ? nir_bcsel(&b_, cond, va, nir_load_var(&b_, lps.va_var)) : va, 1);
+         }
+         if (cond) {
+@@ -3062,6 +3087,10 @@ private:
+             PointerRef an_address{};
+             an_address.kind = PtrKind::GlobalAddr;
+             const bool has_words = keeps_address_words(ptr) && ptr_base_matches_result_ptr_type(an_address, res_tid);
++            if (has_words && is_structure_type(res_tid)) { // whatever else the same variable keeps
++                out = load_address_words(ptr, off, res_tid);
++                return true;
++            }
+             if (eval_const_u64(off, bo)) {
+                 if (vit != local_alloca_ptrs_.end()) {
+                     auto oit = vit->second.find(bo);
+@@ -3078,7 +3107,7 @@ private:
+                             return true;
+                         }
+                         out.is_ptr = true;
+-                        out.ptr = load_local_ptr_slot(lps, ptid);
++                        out.ptr = load_local_ptr_slot(lps, ptid, res_tid);
+                         return true;
+                     }
+                 }
+@@ -3113,7 +3142,7 @@ private:
+                               [](const auto &a, const auto &b) { return a.first < b.first; });
+                     auto build_dyn_slot_tree = [&](auto &self, size_t lo, size_t hi) -> PointerRef {
+                         if (lo + 1u >= hi) {
+-                            return load_local_ptr_slot(*slots[lo].second, ptid);
++                            return load_local_ptr_slot(*slots[lo].second, ptid, res_tid);
+                         }
+                         const size_t mid = lo + (hi - lo) / 2u;
+                         nir_def *cond = (lo + 1u == mid)
+@@ -5607,6 +5636,31 @@ private:
+         return true;
+     }
+ 
++    static std::string kinds_of_choice(const PointerRef &p, int depth = 0) {
++        if (p.kind != PtrKind::Selected) return ptr_kind_name(p.kind);
++        if (depth > 6 || !p.sel_true || !p.sel_false) return "...";
++        return "(" + kinds_of_choice(*p.sel_true, depth + 1) + " or " + kinds_of_choice(*p.sel_false, depth + 1) + ")";
++    }
++
++    // The address behind a choice of any depth. A choice keeps the offset of all its leaves at the top.
++    nir_def *address_of_choice(const PointerRef &p, nir_def *off, int depth = 0) {
++        if (depth > 32) return nullptr;
++        nir_def *va = nullptr;
++        if (p.kind == PtrKind::Selected) {
++            if (!p.sel_cond || !p.sel_true || !p.sel_false) return nullptr;
++            nir_def *t = address_of_choice(*p.sel_true, off, depth + 1), *f = t ? address_of_choice(*p.sel_false, off, depth + 1) : nullptr;
++            if (f) va = nir_bcsel(&b_, p.sel_cond, t, f);
++        } else if (p.kind == PtrKind::PredicatedOff || (p.kind == PtrKind::Invalid && p.is_null_or_dead_const)) {
++            return nir_imm_int64(&b_, 0);
++        } else if (can_materialize_buffer_va(p)) {
++            PointerRef leaf = p;
++            leaf.byte_offset = off;
++            va = materialize_buffer_va(leaf);
++        }
++        if (va && p.null_tex_cond) va = nir_bcsel(&b_, p.null_tex_cond, nir_imm_int64(&b_, 0), va);
++        return va;
++    }
++
+     // The 64-bit address of a structure or function table, 0 for none.
+     bool structure_address(const AirVal &v, AirVal &out) {
+         out = AirVal{};
+@@ -5614,11 +5668,13 @@ private:
+             out.ssa = nir_imm_int64(&b_, 0);
+             return true;
+         }
+-        if (v.is_ptr && can_materialize_buffer_va(v.ptr)) out.ssa = materialize_buffer_va(v.ptr);
++        if (v.is_ptr && v.ptr.kind == PtrKind::Selected) {
++            if ((out.ssa = address_of_choice(v.ptr, v.ptr.byte_offset))) return true;
++        } else if (v.is_ptr && can_materialize_buffer_va(v.ptr)) out.ssa = materialize_buffer_va(v.ptr);
+         if (out.ssa && v.is_ptr && v.ptr.null_tex_cond) out.ssa = nir_bcsel(&b_, v.ptr.null_tex_cond, nir_imm_int64(&b_, 0), out.ssa); // chosen between one and none
+         if (!out.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, std::string("acceleration structure or function table whose address is not known (") +
+                                       (v.is_ptr ? ptr_kind_name(v.ptr.kind) : v.ssa ? "a number" : "nothing") + (v.is_ptr && v.ptr.null_tex_cond ? ", or none" : "") +
+-                                      (v.is_ptr && v.ptr.kind == PtrKind::Selected ? std::string(": ") + ptr_kind_name(v.ptr.sel_true ? v.ptr.sel_true->kind : PtrKind::Invalid) + " or " + ptr_kind_name(v.ptr.sel_false ? v.ptr.sel_false->kind : PtrKind::Invalid) : "") + ")");
++                                      (v.is_ptr && v.ptr.kind == PtrKind::Selected ? ": " + kinds_of_choice(v.ptr) : "") + ")");
+         return true;
+     }
+ 
+@@ -6404,6 +6460,34 @@ private:
+                             if (!lower_store(dp, ev, 8)) return false;
+                         }
+                     }
++                } else if (auto vit = local_alloca_ptrs_.find(src_p.local_var); vit != local_alloca_ptrs_.end()) {
++                    // From a place known only at run time: each pointer of the copy is that of the slot which lies there. Slots that hold only
++                    // addresses need nothing, their words are copied below.
++                    std::vector<std::pair<uint64_t, LocalPtrSlot>> from;
++                    for (const auto &[at, lps] : vit->second) if (!lps.bases.empty()) from.push_back({at, lps});
++                    std::sort(from.begin(), from.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
++                    const bool words_do = keeps_address_words(src_p) && keeps_address_words(dst_p) &&
++                                          std::all_of(from.begin(), from.end(), [](const auto &f) { return holds_only_addresses(f.second); });
++                    std::vector<uint32_t> places;
++                    uint64_t dbo = 0;
++                    if (auto oit = local_alloca_ptr_offsets_.find(dst_p.local_var); oit != local_alloca_ptr_offsets_.end() &&
++                        (!dst_p.byte_offset || eval_const_u64(dst_p.byte_offset, dbo))) {
++                        for (uint64_t at : oit->second) if (at >= dbo && at + 8u <= dbo + nbytes) places.push_back(static_cast<uint32_t>(at - dbo));
++                    } else {
++                        for (uint32_t at = 0; at + 8u <= nbytes; at += 8u) places.push_back(at);
++                    }
++                    if (!from.empty() && !words_do) for (uint32_t rel : places) {
++                        nir_def *at = add_off(soff, rel);
++                        AirVal ev{};
++                        ev.is_ptr = true;
++                        ev.ptr = load_local_ptr_slot(from.back().second, 0u);
++                        for (size_t i = from.size() - 1u; i-- > 0u;) {
++                            ev.ptr = combine_selected_ptrs(nir_ieq_imm(&b_, at, static_cast<int64_t>(from[i].first)), load_local_ptr_slot(from[i].second, 0u), ev.ptr, 0u);
++                        }
++                        PointerRef dp = dst_p;
++                        dp.byte_offset = add_off(dp.byte_offset, rel);
++                        if (!lower_store(dp, ev, 8)) return false;
++                    }
+                 }
+             } else if (!opts_.tier2_argbuf && dst_p.kind == PtrKind::LocalAlloca && dst_p.local_var &&
+                        src_p.kind == PtrKind::ArgumentBuffer && src_p.argbuf_fields) {
+@@ -11050,6 +11134,10 @@ private:
+                                 }
+                             }
+                         }
++                    } else if (inst.kind == InstKind::Load && is_structure_type(inst.type_id)) {
++                        cand.kind = PtrKind::GlobalAddr;
++                        have_cand = true;
++                        collect_ptr_active_bases(cand, cand_bases);
+                     } else if (inst.kind == InstKind::Load && !inst.operands.empty()) {
+                         std::vector<PointerRef> src_bases;
+                         lookup_ptr_bases(inst.operands[0], src_bases);
+@@ -11790,6 +11878,12 @@ private:
+ 
+         std::function<bool(uint32_t, SpillSlot &, const AirVal &)> store_to_slot =
+             [&](uint32_t vid, SpillSlot &ss, const AirVal &dv) -> bool {
++            if (ss.is_ptr_offset && dv.is_ptr && ss.global_va_var && is_structure_type(ss.type_id)) {
++                AirVal at;
++                if (!structure_address(dv, at)) return false;
++                nir_store_var(&b_, ss.global_va_var, at.ssa, 1);
++                return true;
++            }
+             if (ss.is_ptr_offset && dv.is_ptr) {
+                 const PointerRef *cur = ss.has_ptr_tmpl
+                                             ? &ss.ptr_tmpl
+@@ -11806,10 +11900,14 @@ private:
+                 if (dv.ptr.null_tex_cond || dv.ptr.is_null_tex || dv.ptr.kind == PtrKind::Invalid) {
+                     ss.has_null_state = true;
+                 }
+-                nir_store_var(&b_, ss.var, dv.ptr.byte_offset ? dv.ptr.byte_offset : nir_imm_int(&b_, 0), 1);
++                // An address takes its offset along, so none is left; in a choice the offset belongs to every leaf and stays apart.
++                const bool whole_address = ss.global_va_var && ss.base_id_var && ss.multi_bases.size() >= 2u && dv.ptr.kind == PtrKind::GlobalAddr;
++                nir_store_var(&b_, ss.var, dv.ptr.byte_offset && !whole_address ? dv.ptr.byte_offset : nir_imm_int(&b_, 0), 1);
+                 if (ss.global_va_var) {
+                     if (dv.ptr.kind == PtrKind::GlobalAddr) {
+                         nir_store_var(&b_, ss.global_va_var, effective_global_va(dv.ptr), 1);
++                    } else if (dv.ptr.kind == PtrKind::Selected && std::any_of(ss.multi_bases.begin(), ss.multi_bases.end(), [](const PointerRef &b) { return b.kind == PtrKind::GlobalAddr; })) {
++                        nir_store_var(&b_, ss.global_va_var, slot_base_va(dv.ptr), 1);
+                     } else if (dv.ptr.kind == PtrKind::Invalid) {
+                         nir_store_var(&b_, ss.global_va_var, nir_imm_int64(&b_, 0), 1);
+                     }
+@@ -11844,6 +11942,12 @@ private:
+             [&](uint32_t vid, const SpillSlot &ss, AirVal &out_av) -> bool {
+             out_av = AirVal{};
+             out_av.type_id = ss.type_id;
++            if (ss.is_ptr_offset && ss.global_va_var && is_structure_type(ss.type_id)) {
++                const AirType &t = cur_mod_->types[ss.type_id];
++                out_av = address_pointer(nir_load_var(&b_, ss.global_va_var), t.elem_type, t.addr_space == 2u);
++                out_av.type_id = ss.type_id;
++                return true;
++            }
+             if (ss.is_ptr_offset) {
+                 if (ss.base_id_var && ss.multi_bases.size() >= 2u) {
+                     nir_def *bid = nir_load_var(&b_, ss.base_id_var);

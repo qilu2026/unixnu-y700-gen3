@@ -1,0 +1,436 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Encoding of ldp, stp, ldib.b and stib.b from Mesa's ir3-cat6.xml (MIT).
+
+Corrects patch 0035: the message "uses of private memory ... NONE RESERVED" was a false alarm. It took ldib.b and stib.b with a fixed offset for
+ldp and stp. A shader that does use private memory while none is reserved is now refused with a clear error, always, in every stage.
+NATIVE_METAL_WATCH=1 now says with each access to a low address where the pointer was read, what the argument encoder last wrote there, and
+which of its calls it does not carry out. Nothing changes for programs without the switch.
+
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index e62cc15..f8916c8 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -8,6 +8,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <unordered_map>
+ #include <vector>
+ 
+ namespace nm::air {
+@@ -465,27 +466,121 @@ uint64_t indirect_tree_size(nir_shader *nir, uint32_t max_length) {
+ }
+ 
+ // NATIVE_METAL_WATCH=1 (or 2: loads too): where a program would write to an address below 4 GB, where nothing ever lies, it leaves that out and
+-// notes who it was and the address: uint[4] {number of the program, which access of it, low half of the address, 1 write 2 atomic 3 read}
+-// at watch_va + 16 * (1 + n), n counted in the first word.
++// notes who it was, the address and where the pointer came from: uint[8] {number of the program, which access of it, low half of the address,
++// 1 write 2 atomic 3 read, Origin, three words that go with it} at watch_va + 32 * (1 + n), n counted in the first word.
+ uint64_t g_watch_va = 0;
+ uint32_t g_watch_program = 0;
+ bool g_watch_loads = false;
++constexpr uint32_t kWatchNotes = 2047u;
++enum Origin : uint32_t { OriginUnknown = 1, OriginConstant = 2 /* low, high */, OriginMemory = 3 /* the address it was read from: low, high */, OriginBound = 4 /* descriptor, offset */, OriginPrivate = 5, OriginNever = 6 /* a variable nothing was written to */ };
+ 
+-// ldp and stp (ir3-cat6.xml: category in bits 61-63, operation in bits 54-58) in a shader of which the driver would believe that it needs no
+-// memory of its own: they would go to address 0 + place of the thread.
+-void watch_private_memory(const std::vector<uint8_t> &code, uint32_t bytes, const char *name) {
++// ldp and stp (ir3-cat6.xml: category in bits 61-63, operation in bits 54-58) are the only instructions for a thread's own memory. ldib.b and stib.b
++// keep an offset in the same bits, but have 2 in bits 52-53, where ldp and stp have 0. What follows the code (constant_data_offset) is no code.
++uint32_t private_memory_uses(const std::vector<uint8_t> &code, size_t bytes) {
+     uint32_t uses = 0;
+-    for (size_t i = 0; i + 8u <= code.size(); i += 8u) {
++    for (size_t i = 0; i + 8u <= std::min(code.size(), bytes); i += 8u) {
+         uint32_t high;
+         std::memcpy(&high, code.data() + i + 4u, 4);
+         const uint32_t op = (high >> 22) & 0x1fu;
+-        if ((high >> 29) == 6u && (op == 2u || op == 5u)) ++uses;
++        if ((high >> 29) == 6u && ((high >> 20) & 3u) == 0u && (op == 2u || op == 5u)) ++uses;
+     }
+-    if (uses != 0u) std::fprintf(stderr, "[NM-AIR] watch: %s: %u uses of private memory, %u bytes a thread%s\n", name, uses, bytes, bytes == 0u ? " WRONG: NONE RESERVED" : "");
++    return uses;
+ }
+-constexpr uint32_t kWatchNotes = 1023u;
+ 
+-void watch_low_addresses(nir_shader *nir) {
++// Where the base of an address was read, as four words that the shader carries along. Only what is asked for is built.
++class Origins {
++public:
++    Origins(nir_function_impl *impl) : b_(nir_builder_create(impl)) {}
++    nir_def *of(nir_def *address) {
++        const auto known = known_.find(address);
++        if (known != known_.end()) return known->second;
++        nir_instr *from = nir_def_instr(address);
++        if (from->type == nir_instr_type_phi) {
++            nir_phi_instr *old = nir_instr_as_phi(from), *now = nir_phi_instr_create(b_.shader);
++            nir_def_init(&now->instr, &now->def, 4, 32);
++            known_[address] = &now->def; // a loop comes back to it
++            nir_foreach_phi_src (src, old) {
++                nir_def *o = of(src->src.ssa);
++                nir_phi_instr_add_src(now, src->pred, o);
++            }
++            nir_instr_insert(nir_before_block(old->instr.block), &now->instr);
++            return &now->def;
++        }
++        nir_def *r = made(address, from);
++        known_[address] = r;
++        return r;
++    }
++
++private:
++    nir_def *words(uint32_t kind, nir_def *a = nullptr, nir_def *b = nullptr) {
++        nir_def *zero = nir_imm_int(&b_, 0);
++        return nir_vec4(&b_, nir_imm_int(&b_, static_cast<int>(kind)), a ? a : zero, b ? b : zero, zero);
++    }
++    static bool is_offset(nir_def *d) { // a number made longer, or a constant
++        nir_instr *i = nir_def_instr(d);
++        if (i->type == nir_instr_type_load_const) return true;
++        if (i->type != nir_instr_type_alu) return false;
++        switch (nir_instr_as_alu(i)->op) {
++            case nir_op_u2u64: case nir_op_i2i64: case nir_op_ishl: case nir_op_imul: case nir_op_ineg: case nir_op_umul_2x32_64: case nir_op_imul_2x32_64: return true;
++            case nir_op_iadd: return is_offset(nir_instr_as_alu(i)->src[0].src.ssa) && is_offset(nir_instr_as_alu(i)->src[1].src.ssa);
++            default: return false;
++        }
++    }
++    nir_def *made(nir_def *d, nir_instr *from) {
++        if (from->type == nir_instr_type_alu) {
++            nir_alu_instr *a = nir_instr_as_alu(from);
++            nir_def *x = a->src[0].src.ssa;
++            switch (a->op) {
++                case nir_op_iadd: case nir_op_isub: {
++                    nir_def *y = a->src[1].src.ssa;
++                    return of(is_offset(x) && !is_offset(y) ? y : x);
++                }
++                case nir_op_mov: case nir_op_pack_64_2x32: case nir_op_vec2: case nir_op_unpack_64_2x32: return of(x);
++                case nir_op_pack_64_2x32_split: return of(x);
++                case nir_op_unpack_64_2x32_split_x: case nir_op_unpack_64_2x32_split_y: return of(x);
++                case nir_op_bcsel: {
++                    nir_def *t = of(a->src[1].src.ssa), *f = of(a->src[2].src.ssa);
++                    b_.cursor = nir_after_instr(from);
++                    return nir_bcsel(&b_, nir_channel(&b_, x, a->src[0].swizzle[0]), t, f);
++                }
++                default: break;
++            }
++        }
++        b_.cursor = nir_after_instr(from);
++        if (from->type == nir_instr_type_undef) return words(OriginNever);
++        if (from->type == nir_instr_type_load_const) {
++            const nir_load_const_instr *c = nir_instr_as_load_const(from);
++            const uint64_t v = d->bit_size == 64 ? c->value[0].u64 : c->value[0].u32 | (d->num_components > 1u ? static_cast<uint64_t>(c->value[1].u32) << 32 : 0u);
++            return words(OriginConstant, nir_imm_int(&b_, static_cast<int>(v)), nir_imm_int(&b_, static_cast<int>(v >> 32)));
++        }
++        if (from->type == nir_instr_type_intrinsic) {
++            nir_intrinsic_instr *i = nir_instr_as_intrinsic(from);
++            switch (i->intrinsic) {
++                case nir_intrinsic_load_global: case nir_intrinsic_load_global_constant:
++                    return words(OriginMemory, nir_unpack_64_2x32_split_x(&b_, i->src[0].ssa), nir_unpack_64_2x32_split_y(&b_, i->src[0].ssa));
++                case nir_intrinsic_load_ubo: case nir_intrinsic_load_ssbo: {
++                    nir_def *which = i->src[0].ssa;
++                    nir_instr *h = nir_def_instr(which);
++                    if (h->type == nir_instr_type_intrinsic && nir_instr_as_intrinsic(h)->intrinsic == nir_intrinsic_bindless_resource_ir3) which = nir_instr_as_intrinsic(h)->src[0].ssa;
++                    return words(OriginBound, nir_channel(&b_, which, 0), i->src[1].ssa);
++                }
++                case nir_intrinsic_load_scratch: return words(OriginPrivate, i->src[0].ssa);
++                default: break;
++            }
++        }
++        return words(OriginUnknown, nir_imm_int(&b_, static_cast<int>(from->type)), nir_imm_int(&b_, from->type == nir_instr_type_alu ? static_cast<int>(nir_instr_as_alu(from)->op) : from->type == nir_instr_type_intrinsic ? static_cast<int>(nir_instr_as_intrinsic(from)->intrinsic) : 0));
++    }
++    nir_builder b_;
++    std::unordered_map<nir_def *, nir_def *> known_;
++};
++
++void watch_low_addresses(nir_shader *nir, const char *name) {
++    // Pointers in local variables become values first, or their way ends there.
++    nir_split_var_copies(nir);
++    nir_lower_var_copies(nir);
++    nir_lower_vars_to_ssa(nir);
++    nir_opt_copy_prop(nir);
++    nir_opt_constant_folding(nir);
+     nir_foreach_function_impl (impl, nir) {
+         std::vector<nir_intrinsic_instr *> found;
+         nir_foreach_block (block, impl) {
+@@ -497,10 +592,21 @@ void watch_low_addresses(nir_shader *nir) {
+                     (g_watch_loads && op == nir_intrinsic_load_global)) found.push_back(intr);
+             }
+         }
+-        uint32_t which = 0;
++        std::vector<nir_def *> origin;
++        {
++            Origins origins(impl);
++            for (nir_intrinsic_instr *intr : found) origin.push_back(origins.of(intr->src[intr->intrinsic == nir_intrinsic_store_global ? 1 : 0].ssa));
++        }
++        uint32_t which = 0, without = 0;
+         for (nir_intrinsic_instr *intr : found) {
+             const bool store = intr->intrinsic == nir_intrinsic_store_global, load = intr->intrinsic == nir_intrinsic_load_global;
+-            nir_def *address = intr->src[store ? 1 : 0].ssa;
++            nir_def *address = intr->src[store ? 1 : 0].ssa, *from = origin[which];
++            const nir_instr *made = nir_def_instr(from);
++            if (made->type == nir_instr_type_alu && nir_instr_as_alu(const_cast<nir_instr *>(made))->op == nir_op_vec4) {
++                const nir_alu_instr *v = nir_instr_as_alu(const_cast<nir_instr *>(made));
++                const uint32_t kind = nir_src_is_const(v->src[0].src) ? static_cast<uint32_t>(nir_src_as_uint(v->src[0].src)) : 0u;
++                if (kind == OriginNever || (kind == OriginConstant && nir_src_as_uint(v->src[2].src) == 0u)) ++without;
++            }
+             nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
+             nir_if *low = nir_push_if(&b, nir_ieq_imm(&b, nir_unpack_64_2x32_split_y(&b, address), 0));
+             struct _nir_global_atomic_indices count{};
+@@ -510,15 +616,17 @@ void watch_low_addresses(nir_shader *nir) {
+             struct _nir_store_global_indices note{};
+             note.align_mul = 16u;
+             note.write_mask = 0xfu;
+-            _nir_build_store_global(&b, nir_vec4(&b, nir_imm_int(&b, static_cast<int>(g_watch_program)), nir_imm_int(&b, static_cast<int>(which++)),
+-                                                 nir_unpack_64_2x32_split_x(&b, address), nir_imm_int(&b, store ? 1 : load ? 3 : 2)),
+-                                    nir_iadd(&b, nir_imm_int64(&b, static_cast<int64_t>(g_watch_va + 16u)), nir_u2u64(&b, nir_imul_imm(&b, n, 16))), note);
++            nir_def *at = nir_iadd(&b, nir_imm_int64(&b, static_cast<int64_t>(g_watch_va + 32u)), nir_u2u64(&b, nir_imul_imm(&b, n, 32)));
++            _nir_build_store_global(&b, from, nir_iadd_imm(&b, at, 16), note);
++            _nir_build_store_global(&b, nir_vec4(&b, nir_imm_int(&b, static_cast<int>(g_watch_program)), nir_imm_int(&b, static_cast<int>(which)),
++                                                 nir_unpack_64_2x32_split_x(&b, address), nir_imm_int(&b, store ? 1 : load ? 3 : 2)), at, note);
+             nir_pop_if(&b, room);
+             nir_def *nothing = store ? nullptr : nir_imm_zero(&b, intr->def.num_components, intr->def.bit_size);
+             nir_push_else(&b, low);
+             nir_instr_remove(&intr->instr);
+             nir_builder_instr_insert(&b, &intr->instr);
+             nir_pop_if(&b, low);
++            ++which;
+             if (store) continue;
+             nir_def *either = nir_if_phi(&b, nothing, &intr->def);
+             nir_foreach_use_including_if_safe (use, &intr->def) {
+@@ -526,6 +634,7 @@ void watch_low_addresses(nir_shader *nir) {
+                 nir_src_rewrite(use, either);
+             }
+         }
++        if (without != 0u) std::fprintf(stderr, "[NM-AIR] watch: translation %u, %s: %u of %u accesses by address have no base at all\n", g_watch_program, name, without, which);
+         nir_progress(!found.empty(), impl, nir_metadata_none);
+     }
+ }
+@@ -918,7 +1027,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+ #ifndef NDEBUG
+     nir_validate_shader(nir, "air-to-nir raw");
+ #endif
+-    if (g_watch_va != 0u) watch_low_addresses(nir);
++    if (g_watch_va != 0u) watch_low_addresses(nir, entry.func_name.c_str());
+     std::string budget_err;
+     if (!run_frontend_nir_passes(nir, budget_err, res.meta.ray_levels)) {
+         ralloc_free(nir);
+@@ -1186,7 +1295,18 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     refl.branchstack = ir3_shader_branchstack_hw(v);
+     refl.shared_size_bytes = v->shared_size;
+     refl.pvtmem_size_bytes = v->pvtmem_size;
+-    if (g_watch_va != 0u) watch_private_memory(res.ir3_bytes, v->pvtmem_size, entry.func_name.c_str());
++    const uint32_t private_uses = private_memory_uses(res.ir3_bytes, v->constant_data_size ? v->info.constant_data_offset : v->info.size);
++    if (private_uses != 0u && v->pvtmem_size == 0u) { // it would write to address 0 + place of the thread
++        ir3_shader_destroy(shader);
++        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
++        res.error_detail = "the shader uses private memory but none is reserved for it";
++        return res;
++    }
++    if (g_watch_va != 0u) {
++        std::fprintf(stderr, "[NM-AIR] watch: translation %u, %s: %u bytes, %d registers, %u uses of private memory of %u bytes, group %u x %u x %u%s\n", g_watch_program,
++                     entry.func_name.c_str(), v->info.size, v->info.max_reg + 1, private_uses, v->pvtmem_size, v->local_size[0], v->local_size[1], v->local_size[2],
++                     v->local_size_variable ? " (not known)" : "");
++    }
+     refl.subgroup_size = v->info.subgroup_size;
+     refl.max_waves = v->info.max_waves;
+     refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e5e227a..9a508f2 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -13946,6 +13946,7 @@ - (void)_reclaimAliasableRangeOffset:(uint64_t)offset size:(uint64_t)size {
+     buf->_backendBox = _backendBox;
+     buf->_res = info;
+     buf->_length = length;
++    nm_v2_watch_buffer(buf->_res.gpu_va, buf->_length);
+     buf->_options = options;
+     buf->_heap = self;
+     buf->_heapOffset = (NSUInteger)off;
+@@ -17407,6 +17408,7 @@ - (void)setArgumentBuffer:(id<MTLBuffer>)argumentBuffer offset:(NSUInteger)offse
+     NMV2Buffer *buf = (NMV2Buffer *)argumentBuffer;
+     uint8_t *base = (uint8_t *)[buf contents];
+     if (!base || offset > buf->_length || _encodedLength > buf->_length - offset) {
++        if (nm_v2_watch()) nm_v2_watch_argument(_table.get(), 0u, UINT32_MAX, 0u, !base ? "the argument buffer has no memory the CPU reaches" : "the argument buffer is too short");
+         _argBuffer = nil;
+         _argOffset = 0;
+         _argBasePtr = nullptr;
+@@ -17432,13 +17434,16 @@ - (void)setArgumentBuffer:(id<MTLBuffer>)argumentBuffer
+ }
+ 
+ - (void)_writeHandle:(uint64_t)word expectedKind:(uint32_t)kind atIndex:(NSUInteger)index {
+-    if (!_argBuffer || !_argBasePtr || index > UINT32_MAX) return;
++    const auto watch = [&](uint64_t place, const char *why) { if (nm_v2_watch()) nm_v2_watch_argument(_table.get(), place, (uint32_t)index, word, why); };
++    if (!_argBuffer || !_argBasePtr || index > UINT32_MAX) return watch(0u, "no argument buffer is set");
+     auto it = _slotMap.find((uint32_t)index);
+-    if (it == _slotMap.end()) return;
++    if (it == _slotMap.end()) return watch(0u, "the function's arguments have no such index");
+     const NMV2ArgBufSlotEntry &s = it->second;
+-    if (s.kind != kind || s.byte_size != 8u) return;
+-    if ((NSUInteger)s.byte_offset > _encodedLength || 8u > _encodedLength - (NSUInteger)s.byte_offset) return;
++    const uint64_t place = _argBuffer->_res.gpu_va + _argOffset + s.byte_offset;
++    if (s.kind != kind || s.byte_size != 8u) return watch(place, "another kind of argument is at this index");
++    if ((NSUInteger)s.byte_offset > _encodedLength || 8u > _encodedLength - (NSUInteger)s.byte_offset) return watch(place, "outside the encoded length");
+     memcpy(_argBasePtr + s.byte_offset, &word, sizeof(word));
++    watch(place, nullptr);
+     (void)[_argBuffer contents];
+ }
+ 
+@@ -17449,7 +17454,10 @@ - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUIn
+     }
+     if (![(id)buffer isKindOfClass:[NMV2Buffer class]]) return;
+     NMV2Buffer *nb = (NMV2Buffer *)buffer;
+-    if (offset > nb->_length) return;
++    if (offset > nb->_length) {
++        if (nm_v2_watch()) nm_v2_watch_argument(_table.get(), 0u, (uint32_t)index, offset, "the offset is beyond the buffer");
++        return;
++    }
+     [self _writeHandle:(nb->_res.gpu_va + (uint64_t)offset) expectedKind:kNMV2ArgBufBuffer atIndex:index];
+ }
+ 
+@@ -30985,6 +30993,7 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
+                 buf->_smallSliceOffset = sliceOff;
+                 buf->_smallSliceAllocSize = allocBytes;
+                 buf->_length = length;
++                nm_v2_watch_buffer(buf->_res.gpu_va, buf->_length);
+                 buf->_options = options;
+                 return buf;
+             }
+@@ -31055,6 +31064,7 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
+         buf->_backendBox = st->_backendBox;
+         buf->_res = info;
+         buf->_length = length;
++        nm_v2_watch_buffer(buf->_res.gpu_va, buf->_length);
+         buf->_options = options;
+         buf->_ownedPoolEpoch = poolEpoch;
+         buf->_ownedPoolBucketBytes = bucketBytes;
+@@ -31090,6 +31100,7 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
+     buf->_backendBox = st->_backendBox;
+     buf->_res = info;
+     buf->_length = length;
++    nm_v2_watch_buffer(buf->_res.gpu_va, buf->_length);
+     buf->_options = options;
+     return buf;
+ }
+@@ -31187,6 +31198,7 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
+     buf->_res = viewInfo;
+     buf->_noCopyRoot = root;
+     buf->_length = length;
++    nm_v2_watch_buffer(buf->_res.gpu_va, buf->_length);
+     buf->_options = options;
+     buf->_deallocator = [deallocator copy];
+     buf->_noCopyPtr = pointer;
+@@ -31329,6 +31341,7 @@ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
+     CFRetain(iosurface);
+     buf->_iosurface = iosurface;
+     buf->_length = (NSUInteger)allocSize;
++    nm_v2_watch_buffer(buf->_res.gpu_va, buf->_length);
+     buf->_options = MTLResourceStorageModeShared;
+     buf->_physRange = nm_v2_make_phys_range(
+         surfId,
+diff --git a/objc/NativeAdrenoMetalV2/Watch.inc b/objc/NativeAdrenoMetalV2/Watch.inc
+index 7bd2088..616060f 100644
+--- a/objc/NativeAdrenoMetalV2/Watch.inc
++++ b/objc/NativeAdrenoMetalV2/Watch.inc
+@@ -2,10 +2,12 @@
+ // Watch.inc - part of NativeAdrenoMetalV2.mm: finding faults and slow places with a program nobody may take apart. Nothing of it runs unless asked for.
+ //   NATIVE_METAL_WATCH=1    each shader leaves out writes to addresses below 4 GB, where nothing lies, and notes them; the notes, the driver's own
+ //                           messages (they go to the system's log otherwise) and buffers a shader names but the program never bound are printed.
+-//                           Shaders are translated anew. 2: loads too.
++//                           Shaders are translated anew. 2: loads too. With each note: where the pointer came from, and if that was a buffer in
++//                           memory, what the argument encoder last wrote there. What the argument encoder does not write is said as well.
+ //   NATIVE_METAL_PROFILE=1  the GPU's time of every pass, dispatch and copy (cpp/pm4-a740/src/watch.hpp)
+ // What is printed: names of functions, sizes, numbers of slots. Nothing of what is in a shader or a buffer.
+ 
++#include <map>
+ #include <mutex>
+ #include <thread>
+ #include <unordered_map>
+@@ -39,6 +41,44 @@ static void nm_v2_watch_say(const char *fmt, ...) {
+ static id<MTLBuffer> sNMV2WatchNotes = nil, sNMV2ProfileTimes = nil;
+ static std::mutex sNMV2WatchLock;
+ static std::vector<std::string> sNMV2WatchPrograms; // by number, from 1 on
++static const uint32_t kNMV2WatchNotes = 2047u;
++static std::map<uint64_t, uint64_t> sNMV2WatchBuffers;            // address -> length, the newest at each address
++struct NMV2WatchEntry { uint32_t index; uint64_t value; const char *why; };
++static std::unordered_map<uint64_t, NMV2WatchEntry> sNMV2WatchArguments; // place in an argument buffer -> what the encoder did there last
++
++static void nm_v2_watch_buffer(uint64_t va, uint64_t bytes) {
++    if (!nm_v2_watch()) return;
++    std::lock_guard<std::mutex> g(sNMV2WatchLock);
++    if (sNMV2WatchBuffers.size() < 200000u || sNMV2WatchBuffers.count(va)) sNMV2WatchBuffers[va] = bytes;
++}
++// why: nullptr if it was written. place 0: not known. Each reason once for an encoder's index.
++static void nm_v2_watch_argument(const void *layout, uint64_t place, uint32_t index, uint64_t value, const char *why) {
++    if (!nm_v2_watch()) return;
++    {
++        std::lock_guard<std::mutex> g(sNMV2WatchLock);
++        if (place != 0u && (sNMV2WatchArguments.size() < 1000000u || sNMV2WatchArguments.count(place))) sNMV2WatchArguments[place] = {index, value, why};
++        if (!why) return;
++        static std::unordered_map<uint64_t, uint32_t> told;
++        if (++told[((uint64_t)(uintptr_t)layout << 16) ^ ((uint64_t)index << 1) ^ (uint64_t)(uintptr_t)why << 32] != 1u) return;
++    }
++    nm_v2_watch_say("argument encoder: index %u NOT WRITTEN: %s", index, why);
++}
++// What is known of a place in memory, with the lock held.
++static std::string nm_v2_watch_place(uint64_t at) {
++    char t[256];
++    std::string r;
++    auto b = sNMV2WatchBuffers.upper_bound(at);
++    if (b != sNMV2WatchBuffers.begin() && (--b, at - b->first < b->second)) {
++        snprintf(t, sizeof(t), "byte %llu of a buffer of %llu bytes", (unsigned long long)(at - b->first), (unsigned long long)b->second);
++        r = t;
++    } else {
++        r = "no buffer of the program (the driver's own table, or freed)";
++    }
++    const auto a = sNMV2WatchArguments.find(at);
++    if (a == sNMV2WatchArguments.end()) return r + ", never written by an argument encoder";
++    snprintf(t, sizeof(t), ", argument encoder's index %u: %s%s", a->second.index, a->second.why ? "NOT WRITTEN: " : a->second.value ? "an address was written" : "nil was written", a->second.why ?: "");
++    return r + t;
++}
+ 
+ // Once the first device is there.
+ static void nm_v2_watch_begin(id<MTLDevice> device) {
+@@ -47,24 +87,38 @@ static void nm_v2_watch_begin(id<MTLDevice> device) {
+         if (sNMV2ProfileTimes) nm_pm4_a740_profile_memory(sNMV2ProfileTimes.gpuAddress, sNMV2ProfileTimes.contents, 1u << 20);
+     }
+     if (!nm_v2_watch() || sNMV2WatchNotes) return;
+-    sNMV2WatchNotes = [device newBufferWithLength:16384 options:MTLResourceStorageModeShared];
++    sNMV2WatchNotes = [device newBufferWithLength:32u * (kNMV2WatchNotes + 1u) options:MTLResourceStorageModeShared];
+     if (!sNMV2WatchNotes) return;
+-    memset(sNMV2WatchNotes.contents, 0, 16384);
++    memset(sNMV2WatchNotes.contents, 0, 32u * (kNMV2WatchNotes + 1u));
+     std::thread([] {
+         const volatile uint32_t *w = (const volatile uint32_t *)sNMV2WatchNotes.contents;
+         uint32_t told = 0;
+         std::unordered_map<uint64_t, uint32_t> seen;
+         for (;;) {
+             usleep(500000);
+-            const uint32_t count = w[0], have = std::min(count, 1023u);
++            const uint32_t count = w[0], have = std::min(count, kNMV2WatchNotes);
+             if (count == told) continue;
+-            for (uint32_t i = std::min(told, 1023u); i < have; ++i) {
+-                const volatile uint32_t *n = w + 4u * (1u + i);
++            for (uint32_t i = std::min(told, kNMV2WatchNotes); i < have; ++i) {
++                const volatile uint32_t *n = w + 8u * (1u + i);
+                 if (n[0] == 0u) break; // not there yet
+                 const uint32_t times = ++seen[((uint64_t)n[0] << 32) | (n[3] << 16) | n[1]];
+                 std::string who = "?";
+-                { std::lock_guard<std::mutex> g(sNMV2WatchLock); if (n[0] <= sNMV2WatchPrograms.size()) who = sNMV2WatchPrograms[n[0] - 1u]; }
+-                if (times <= 4u) nm_v2_watch_say("%s: %s of address %08x (its access %u)", who.c_str(), n[3] == 1u ? "WRITE" : n[3] == 2u ? "ATOMIC" : "read", n[2], n[1]);
++                if (times > 4u) continue;
++                char from[512];
++                const uint64_t word = n[5] | (uint64_t)n[6] << 32;
++                {
++                    std::lock_guard<std::mutex> g(sNMV2WatchLock);
++                    if (n[0] <= sNMV2WatchPrograms.size()) who = sNMV2WatchPrograms[n[0] - 1u];
++                    switch (n[4]) {
++                        case 2u: snprintf(from, sizeof(from), "a constant %llx", (unsigned long long)word); break;
++                        case 3u: snprintf(from, sizeof(from), "read at %llx: %s", (unsigned long long)word, nm_v2_watch_place(word).c_str()); break;
++                        case 4u: snprintf(from, sizeof(from), "read through descriptor %u at byte %u%s", n[5], n[6], n[5] == 31u ? " (the table of the bound buffers, 8 bytes each)" : ""); break;
++                        case 5u: snprintf(from, sizeof(from), "read from private memory"); break;
++                        case 6u: snprintf(from, sizeof(from), "a variable that nothing was written to: OUR FAULT"); break;
++                        default: snprintf(from, sizeof(from), "not followed (%u, %u)", n[5], n[6]);
++                    }
++                }
++                nm_v2_watch_say("%s: %s of address %08x (its access %u); base: %s", who.c_str(), n[3] == 1u ? "WRITE" : n[3] == 2u ? "ATOMIC" : "read", n[2], n[1], from);
+             }
+             nm_v2_watch_say("%u accesses to low addresses so far", count);
+             told = count;

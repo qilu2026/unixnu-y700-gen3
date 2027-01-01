@@ -1,0 +1,151 @@
+SPDX-License-Identifier: MIT
+Written for this driver. What asks for it and how the chip is told: Mesa's ir3 and turnip (MIT).
+
+Fragment functions with [[sample_id]], [[sample_perspective]], [[sample_no_perspective]] or that read [[color(n)]] ran once per pixel, and every
+sample got what sample 0 should have. With NATIVE_METAL_PER_SAMPLE=1 they run once per sample in passes with 2 or 4 samples. Off, because it
+costs up to that many times the work. Other functions get the same machine code, with the switch and without.
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+index a48b27c..1ee3752 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -54,6 +54,7 @@ struct LoweringOptions {
+     bool bindless = true;
+     bool fs_desc_set_1 = false;
+     bool single_sample = false;
++    bool per_sample = false;
+     bool tier2_argbuf = false;
+     bool capture_nir = false;
+     bool capture_disasm = false;
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index abf4c90..490ba48 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -62,6 +62,7 @@ enum NmAirCompileFlags {
+     NM_AIR_FLAG_RAY_TRACING      = 1u << 10, /* Lower ray tracing in kernels, vertex and fragment functions (cpp/ray); without it such shaders are refused */
+     NM_AIR_FLAG_DRAW_SLOTS       = 1u << 12, /* Kernels may encode draws (draw_slots.h); vertex functions keep the constants free that such draws write */
+     NM_AIR_FLAG_RAY_HARDWARE     = 1u << 11, /* Kernels ask the Adreno 750's ray tracing instruction where a structure has nodes for it (cpp/ray/HARDWARE.md) */
++    NM_AIR_FLAG_PER_SAMPLE       = 1u << 13, /* Fragment functions that ask for their sample run once per sample (needs one of the RASTER_SAMPLES flags) */
+ };
+ 
+ enum NmAirReflectionFlags {
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index 20ab72d..59faa42 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -38,7 +38,7 @@ constexpr uint32_t kSemanticCompileFlagsMask =
+     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+     NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_RAY_TRACING | NM_AIR_FLAG_RAY_HARDWARE |
+-    NM_AIR_FLAG_DRAW_SLOTS;
++    NM_AIR_FLAG_DRAW_SLOTS | NM_AIR_FLAG_PER_SAMPLE;
+ 
+ std::atomic<uint64_t> g_tmp_seq{1};
+ 
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index fb84f2d..b662b2a 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1959,6 +1959,7 @@ private:
+                 av.ssa = cast_sysval_to_type(nir_load_front_face(&b_, 1), tid);
+                 break;
+             case AirArgKind::SampleId:
++                run_per_sample();
+                 av.ssa = cast_sysval_to_type(
+                     opts_.single_sample ? nir_imm_int(&b_, 0) : nir_load_sample_id(&b_), tid);
+                 break;
+@@ -2046,6 +2047,7 @@ private:
+                 // SB6_FS_TEX slot i (0..7) so pm4-a740 can bind TILE6_2 @ GMEM_BASE in GMEM passes
+                 // (or Sysmem descriptors in Sysmem passes) via CP_LOAD_STATE6_FRAG +
+                 // SP_PS_TEXMEMOBJ_BASE without forcing SYSMEM or mutating bindless tables.
++                if (is_ms_fb) run_per_sample(); // each sample has a colour of its own
+                 nir_tex_instr *tex = nir_tex_instr_create(b_.shader, 2u);
+                 tex->op = is_ms_fb ? nir_texop_txf_ms : nir_texop_txf;
+                 tex->sampler_dim = is_ms_fb ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
+@@ -2254,6 +2256,7 @@ private:
+                 } else {
+                     nir_def *bary = nullptr;
+                     if (arg.sample_interp) {
++                        run_per_sample();
+                         struct _nir_load_barycentric_sample_indices bi{};
+                         bi.interp_mode = imode;
+                         bary = _nir_build_load_barycentric_sample(&b_, 32, bi);
+@@ -2354,6 +2357,13 @@ private:
+         return true;
+     }
+ 
++    // A function that asks for its sample's number, for values at its sample or for the colour there runs once per sample (as Mesa's
++    // spirv_to_nir.c decides). With one sample nothing changes.
++    void run_per_sample() {
++        if (opts_.per_sample && entry_.stage == AirStage::Fragment && !opts_.single_sample && opts_.raster_sample_count > 1u)
++            b_.shader->info.fs.uses_sample_shading = true;
++    }
++
+     nir_def *primitive_id_ = nullptr; // of a fragment, read once
+     nir_def *first_is_second_ = nullptr, *first_is_third_ = nullptr; // where the program's first vertex is among the rasteriser's corners
+     enum class Where { Center, Centroid, Sample, Offset };
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 90276a4..008c84c 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -87,7 +87,7 @@ constexpr uint32_t kHarvestSemanticFlagsMask =
+     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+     NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_RAY_TRACING | NM_AIR_FLAG_RAY_HARDWARE |
+-    NM_AIR_FLAG_DRAW_SLOTS;
++    NM_AIR_FLAG_DRAW_SLOTS | NM_AIR_FLAG_PER_SAMPLE;
+ 
+ std::mutex g_fc_harvest_mu;
+ std::unordered_set<std::string> g_fc_harvest_seen;
+@@ -1703,6 +1703,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     lopts.bindless = (req->flags & NM_AIR_FLAG_BINDLESS) != 0;
+     lopts.fs_desc_set_1 = (req->flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0;
+     lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
++    lopts.per_sample = (req->flags & NM_AIR_FLAG_PER_SAMPLE) != 0;
+     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
+     lopts.ray_tracing = (req->flags & NM_AIR_FLAG_RAY_TRACING) != 0;
+     lopts.ray_hardware = lopts.ray_tracing && (req->flags & NM_AIR_FLAG_RAY_HARDWARE) != 0;
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 2cde79b..8146f37 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -2348,8 +2348,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         .coord_mask = fragcoord_compmask,
+         .interp_en = enable_varyings,
+     );
+-    const enum a6xx_fragcoord_sample_mode fc_mode =
+-        sample_shading ? FRAGCOORD_SAMPLE : FRAGCOORD_CENTER;
++    // Metal's [[position]] is that of the pixel's centre in functions that run once per sample, too, unlike Vulkan's (tu_shader.cc).
++    const enum a6xx_fragcoord_sample_mode fc_mode = FRAGCOORD_CENTER;
+     const auto rb_ps_in = A6XX_RB_PS_INPUT_CNTL(
+         .samplemask = valid_regid(smask_in_regid),
+         .postdepthcoverage = post_depth_cov,
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index dd4b388..0d55ad9 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -903,6 +903,16 @@ static inline BOOL nm_v2_indirect_commands(void) {
+     return sEnabled;
+ }
+ 
++// NATIVE_METAL_PER_SAMPLE=1: fragment functions with [[sample_id]], [[sample_perspective]], [[sample_no_perspective]] or [[color(n)]] run once per
++// sample. Without it they run once per pixel, and every sample gets what sample 0 should have.
++static inline BOOL nm_v2_per_sample(void) {
++    static const BOOL sEnabled = []() {
++        const char *e = getenv("NATIVE_METAL_PER_SAMPLE");
++        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++    }();
++    return sEnabled;
++}
++
+ // interpolate_at_center, _centroid, _offset and _sample always work; NATIVE_METAL_PULL_MODEL=1 also tells programs so (supportsPullModelInterpolation).
+ static inline BOOL nm_v2_pull_model(void) {
+     static const BOOL sEnabled = []() {
+@@ -15954,6 +15964,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 } else if (rasterSampleCount == 4u) {
+                     req.flags |= NM_AIR_FLAG_RASTER_SAMPLES_4;
+                 }
++                if ((rasterSampleCount == 2u || rasterSampleCount == 4u) && nm_v2_per_sample()) req.flags |= NM_AIR_FLAG_PER_SAMPLE;
+             }
+         }
+         if (hasLocalOverride) {

@@ -1,0 +1,125 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Lengths and alignments measured on an Apple M3.
+
+newArgumentEncoderWithBufferIndex: gave nothing for buffers that the function does not use and for buffers without resources. There is an encoder for
+them now, as on a Mac.
+
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 96931f6..f1e40b3 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -1310,6 +1310,8 @@ struct ArgBufLayoutBuilder {
+         out_layout_idx = idx;
+         return true;
+     }
++
++#include "plain_layout.inc"
+ };
+ 
+ NmAirStatus parse_metallib_entry(const uint8_t *metallib_bytes,
+@@ -1607,19 +1609,15 @@ NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_byte
+         (void)eval_fc_global_u32(mod, fc_map, raw_a.location_index_global_val_id, loc);
+         if (loc != buffer_index) continue;
+ 
+-        bool active = !raw_a.unused;
++        // One that the function does not use has an encoder, too.
+         uint32_t pred_v = 1u;
+-        if (active && eval_fc_global_u32(mod, fc_map, raw_a.fc_pred_global_val_id, pred_v) && pred_v == 0u) {
+-            active = false;
+-        }
+-        if (!active) continue;
+-        if (found != nullptr) {
++        if (eval_fc_global_u32(mod, fc_map, raw_a.fc_pred_global_val_id, pred_v) && pred_v == 0u) continue;
++        if (found != nullptr && found->unused == raw_a.unused) {
+             return NM_AIR_ERR_INVALID_ARGUMENT;
+         }
+-        found = &raw_a;
++        if (!found || found->unused) found = &raw_a;
+     }
+-    if (!found || found->kind != nm::air::AirArgKind::ArgumentBuffer ||
+-        found->struct_type_info_md_id == 0u) {
++    if (!found || (found->kind == nm::air::AirArgKind::ArgumentBuffer && found->struct_type_info_md_id == 0u)) {
+         return NM_AIR_ERR_INVALID_ARGUMENT;
+     }
+ 
+@@ -1640,7 +1638,9 @@ NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_byte
+ 
+     ArgBufLayoutBuilder builder{mod, fc_map, {}, {}, {}};
+     uint32_t root_idx = kReflNoneIdx;
+-    if (!builder.build_layout(found->struct_type_info_md_id, sz, align, 0, root_idx) ||
++    if (found->kind == nm::air::AirArgKind::Buffer) {
++        if (!builder.build_plain_layout(found->struct_type_info_md_id)) return NM_AIR_ERR_INVALID_BITCODE;
++    } else if (!builder.build_layout(found->struct_type_info_md_id, sz, align, 0, root_idx) ||
+         root_idx != 0u || builder.layouts.empty()) {
+         return NM_AIR_ERR_INVALID_BITCODE;
+     }
+diff --git a/cpp/air-to-nir/src/plain_layout.inc b/cpp/air-to-nir/src/plain_layout.inc
+new file mode 100644
+index 0000000..57e6deb
+--- /dev/null
++++ b/cpp/air-to-nir/src/plain_layout.inc
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: MIT
++// plain_layout.inc - part of ArgBufLayoutBuilder (air_to_nir_cabi.cpp): the argument encoder of a buffer that is no argument buffer, as an Apple
++// M3 makes it (measured with tests/enc.mm). Programs that make an encoder for every buffer of a function get one there, so they must get one here.
++//
++// A struct without resources: its members all have index 0, those of an array 0, 1, 2 and so on, and mostly the last one with an index counts
++// (so a program can only rely on the place of a single member). Each takes 8 bytes, so the length is not that of the struct. A buffer of numbers: nothing in it, length 0.
++bool plain_members(uint32_t md_id, uint32_t base, int depth, std::map<uint32_t, uint32_t> &places, uint32_t &last) {
++    const auto *sti = get_md(md_id);
++    if (depth > 16 || !sti || sti->kind != nm::air::MdKind::Node) return false;
++    const auto &ops = sti->operands;
++    std::map<uint32_t, uint32_t> nested;
++    size_t j = 0u;
++    while (j < ops.size()) {
++        uint32_t inner = 0u;
++        std::string tag;
++        uint64_t offset = 0u, size = 0u, count = 0u;
++        if (j + 1u < ops.size() && md_str(ops[j], tag) && tag == "air.struct_type_info") {
++            inner = ops[j + 1u];
++            j += 2u;
++        }
++        if (!(j + 4u < ops.size() && md_u64_or_fc(ops[j], offset) && md_u64_or_fc(ops[j + 1u], size) && md_u64_or_fc(ops[j + 2u], count))) return false;
++        j += 5u;
++        while (j < ops.size() && md_str(ops[j], tag) && tag != "air.struct_type_info") {
++            if (tag == "air.indirect_argument") return false; // not a plain one
++            j += tag == "air.array_type_info" ? 2u : 1u;
++        }
++        count = std::max<uint64_t>(count, 1u);
++        if (count > 65536u || offset + count * size > UINT32_MAX - base) return false;
++        for (uint32_t e = 0u; e < count; ++e) {
++            const uint32_t at = base + static_cast<uint32_t>(offset + e * size);
++            if (inner) {
++                std::map<uint32_t, uint32_t> members;
++                if (!plain_members(inner, at, depth + 1, members, last)) return false;
++                for (const auto &[index, place] : members) nested[e + index] = place;
++            } else {
++                places[e] = at;
++                last = std::max(last, at);
++            }
++        }
++    }
++    for (const auto &[index, place] : nested) places[index] = place;
++    return true;
++}
++
++bool build_plain_layout(uint32_t md_id) {
++    if (md_id == 0u) {
++        layouts.push_back(NmAirArgBufLayout{0u, 1u, 0u, 0u});
++        return true;
++    }
++    std::map<uint32_t, uint32_t> places;
++    uint32_t last = 0u;
++    if (!plain_members(md_id, 0u, 0, places, last) || last > UINT32_MAX - 16u) return false;
++    for (const auto &[index, place] : places) {
++        NmAirArgBufSlot slot{};
++        slot.argument_index = index;
++        slot.kind = NM_AIR_ARGBUF_CONSTANT;
++        slot.byte_offset = place;
++        slot.byte_size = 8u;
++        slot.nested_layout = kReflNoneIdx;
++        slots.push_back(slot);
++    }
++    layouts.push_back(NmAirArgBufLayout{(last + 8u + 7u) & ~7u, 8u, 0u, static_cast<uint32_t>(slots.size())});
++    return true;
++}

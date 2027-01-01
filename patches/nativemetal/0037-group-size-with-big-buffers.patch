@@ -1,0 +1,56 @@
+SPDX-License-Identifier: MIT
+Written for this driver. The limit of registers is calc_limit_pressure_for_cs_with_barrier in Mesa's ir3_ra.c (MIT).
+
+A kernel with a buffer of more than 128 MB gets a variant of its own, and that one forgot the size of the threadgroup. With barriers such a kernel
+has 12 registers instead of up to 48 and keeps the rest in memory. The size is kept now, for up to four sizes of a kernel.
+NATIVE_METAL_DISABLE_CS_TPG_SPEC=1 gives the way before.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 9a508f2..dd4b388 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -18194,24 +18194,23 @@ - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLS
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
+     if (sDisableTpgSpec && !big) return self;
+-    if (big) tpg = MTLSizeMake(0, 0, 0);
+-    const NSUInteger w = tpg.width, h = tpg.height, d = tpg.depth;
+-    if (!big && (w == 0 || h == 0 || d == 0 || w > 1024 || h > 1024 || d > 1024 || (w * h * d) > 1024)) {
+-        return self;
++    // With an unknown group size a shader with barriers gets registers for 1024 threads (calc_limit_pressure_for_cs_with_barrier in Mesa's
++    // ir3_ra.c: 12 instead of up to 48) and spills the rest. So the variant for big buffers is made for the group size, too, up to four sizes;
++    // zero stands for the one that takes any size.
++    NSUInteger w = tpg.width, h = tpg.height, d = tpg.depth;
++    if (w == 0 || h == 0 || d == 0 || w > 1024 || h > 1024 || d > 1024 || (w * h * d) > 1024 || (big && sDisableTpgSpec)) {
++        if (!big) return self;
++        w = h = d = 0;
+     }
+     const uint64_t keyVal = ((uint64_t)w) | ((uint64_t)h << 16) | ((uint64_t)d << 32) | (big ? 1ULL << 63 : 0ULL);
+     NSNumber *key = @(keyVal);
++    BOOL without = NO; // no variant for this size
+     NMV2_LOCK(self) {
+         id cached = _tpgSpecCache[key];
+-        if (cached) {
+-            return [cached isKindOfClass:[NMV2ComputePipelineState class]]
+-                ? (NMV2ComputePipelineState *)cached
+-                : self;
+-        }
+-        if (_tpgSpecCache.count >= 4u && !big) {
+-            return self;
+-        }
++        if ([cached isKindOfClass:[NMV2ComputePipelineState class]]) return (NMV2ComputePipelineState *)cached;
++        without = cached || (_tpgSpecCache.count >= 4u && w);
+     }
++    if (without) return big && w ? [self _specializedPipelineForThreadsPerThreadgroup:MTLSizeMake(0, 0, 0) bigBuffers:YES] : self;
+     id<MTLDevice> dev = _device;
+     if (!dev) return self;
+     const uint32_t ls[3] = {(uint32_t)w, (uint32_t)h, (uint32_t)d | (big ? NM_AIR_BIG_BUFFERS : 0u)};
+@@ -18247,7 +18246,7 @@ - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLS
+                         _threadsizeMode, result->_threadsizeMode);
+         return result;
+     }
+-    return self;
++    return big && w ? [self _specializedPipelineForThreadsPerThreadgroup:MTLSizeMake(0, 0, 0) bigBuffers:YES] : self;
+ }
+ - (void)dealloc {
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);

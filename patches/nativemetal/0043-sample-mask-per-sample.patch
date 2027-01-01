@@ -1,0 +1,84 @@
+SPDX-License-Identifier: MIT
+Written for this driver
+
+[[sample_mask]] in a function that runs once per sample (0039) had only the bit of the running sample, as the chip gives it. Metal wants all samples
+of the pixel that the triangle covers: they are calculated from the triangle's edges. Within about 1/500 pixel of an edge the answer may differ from
+what was drawn. Only functions that read the mask and run per sample change.
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index ae381bc..0cebc82 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -631,6 +631,7 @@ public:
+             return out;
+         }
+ 
++        complete_sample_mask();
+         if (!finalize_dynamic_threadgroup_layout()) {
+             ralloc_free(b_.shader);
+             out.status = (status_ != NM_AIR_OK) ? status_ : NM_AIR_ERR_NIR_LOWERING_FAILED;
+@@ -2040,7 +2041,7 @@ private:
+                 break;
+             case AirArgKind::SampleMask:
+                 av.ssa = cast_sysval_to_type(
+-                    opts_.single_sample ? nir_imm_int(&b_, 1) : nir_load_sample_mask_in(&b_), tid);
++                    opts_.single_sample ? nir_imm_int(&b_, 1) : sample_mask_in(), tid);
+                 break;
+             case AirArgKind::PointCoord: {
+                 uint32_t pbase = 0;
+@@ -2440,6 +2441,7 @@ private:
+     }
+ 
+ #include "patches.inc"
++#include "sample_mask.inc"
+ 
+     nir_def *primitive_id_ = nullptr; // of a fragment, read once
+     nir_def *first_is_second_ = nullptr, *first_is_third_ = nullptr; // where the program's first vertex is among the rasteriser's corners
+diff --git a/cpp/air-to-nir/src/sample_mask.inc b/cpp/air-to-nir/src/sample_mask.inc
+new file mode 100644
+index 0000000..dbdc3cb
+--- /dev/null
++++ b/cpp/air-to-nir/src/sample_mask.inc
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: MIT
++// sample_mask.inc - part of the class in air_to_nir.cpp: [[sample_mask]] of a fragment function that runs once per sample.
++//
++// Metal gives such a function all samples of the pixel that the triangle covers, as in a function that runs once per pixel. The chip then
++// gives only the bit of the sample that runs (measured on the Adreno 750; Vulkan wants it like that). So the others are calculated: a sample
++// is covered if it lies inside the three edges, and if it lies on one, by the usual rule of the top and left edges. The chip puts the corners on
++// a grid first, so a sample closer to an edge than about 1/500 pixel may be counted differently than drawn. A line or a point has no three
++// edges: its mask stays that of the chip. What the near plane or a clip distance cuts off within a pixel still counts as covered.
++nir_def *mask_of_chip_ = nullptr;
++
++nir_def *sample_mask_in() {
++    return mask_of_chip_ = nir_load_sample_mask_in(&b_);
++}
++
++// After the function's code: only then it is known whether it runs per sample.
++void complete_sample_mask() {
++    if (!mask_of_chip_ || !b_.shader->info.fs.uses_sample_shading) return;
++    b_.cursor = nir_after_def(mask_of_chip_);
++    b_.shader->info.fs.needs_coarse_quad_helper_invocations = true; // for the differences between pixels
++
++    nir_def *ij = nir_load_barycentric_pixel(&b_, 32, .interp_mode = INTERP_MODE_NOPERSPECTIVE);
++    nir_def *i = nir_channel(&b_, ij, 0), *j = nir_channel(&b_, ij, 1);
++    nir_def *weight = nir_vec3(&b_, i, j, nir_fsub(&b_, nir_fsub_imm(&b_, 1.0, i), j)); // one for each edge: 0 on it, more inside
++    nir_def *right = nir_ddx(&b_, weight), *down = nir_ddy(&b_, weight);
++    nir_def *steep = nir_fadd(&b_, nir_fabs(&b_, right), nir_fabs(&b_, down)); // how much it changes over a pixel
++    nir_def *level = nir_fge(&b_, nir_fmul_imm(&b_, steep, 1.0 / 4096.0), nir_fabs(&b_, right));
++    nir_def *owns = nir_bcsel(&b_, level, nir_fgt_imm(&b_, down, 0.0), nir_fgt_imm(&b_, right, 0.0)); // a top or a left edge
++    nir_def *on_edge = nir_fmul_imm(&b_, steep, 1.0 / 1024.0); // corners lie on a grid of 1/256 pixel
++    nir_def *area = nir_fsub(&b_, nir_fmul(&b_, nir_channel(&b_, right, 0), nir_channel(&b_, down, 1)), nir_fmul(&b_, nir_channel(&b_, right, 1), nir_channel(&b_, down, 0)));
++
++    nir_def *mask = nir_imm_int(&b_, 0);
++    for (uint32_t s = 0; s < opts_.raster_sample_count; ++s) {
++        nir_def *at = nir_fadd_imm(&b_, sample_position(nir_imm_int(&b_, (int)s)), -0.5);
++        nir_def *there = nir_fmad(&b_, nir_replicate(&b_, nir_channel(&b_, at, 0), 3), right, weight);
++        there = nir_fmad(&b_, nir_replicate(&b_, nir_channel(&b_, at, 1), 3), down, there);
++        nir_def *in = nir_bcsel(&b_, nir_flt(&b_, nir_fabs(&b_, there), on_edge), owns, nir_fgt_imm(&b_, there, 0.0));
++        mask = nir_ior(&b_, mask, nir_bcsel(&b_, nir_ball(&b_, in), nir_imm_int(&b_, (int)(1u << s)), nir_imm_int(&b_, 0)));
++    }
++    mask = nir_bcsel(&b_, nir_fneu_imm(&b_, area, 0.0), mask, nir_imm_int(&b_, 0));
++    mask = nir_ior(&b_, mask, mask_of_chip_);
++    nir_def_rewrite_uses_after(mask_of_chip_, mask);
++}

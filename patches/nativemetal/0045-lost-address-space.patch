@@ -1,0 +1,197 @@
+SPDX-License-Identifier: MIT
+Written for this driver
+
+After a page fault the kernel takes the program's GPU address space out of use, and every allocation fails from then on. The driver tried again
+about 200000 times a second and said only "failed to allocate ... bindless pool". Now it asks ten times a second at most, and the error names the cause.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index a3cceae..c1205cd 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1206,6 +1206,12 @@ static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *
+     return buf;
+ }
+ 
++// What a failed allocation is called: with the cause if the kernel took the program's GPU address space out of use, since then every one fails.
++static NSString *nm_v2_no_memory(NmV2Device *dev, NSString *what) {
++    if (!dev || !nm_v2_device_address_space_lost(dev)) return what;
++    return [what stringByAppendingString:@": the kernel took this program's GPU address space out of use, as after a page fault of its GPU work; it needs a new start"];
++}
++
+ // Mesa tu_shader.cc:2867-2898 / freedreno_devices.py:1078-1087 exact Adreno 740 (0x43050a01)
+ // PVT_MEM sizing: 6 SP cores (num_ccu=6), 4096 fibers/SP (128 * 2 * 16).
+ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
+@@ -5187,6 +5193,11 @@ - (void)_armAirCompilerTeardownWithDelayNs:(uint64_t)delayNs {
+ #endif
+ 
+ - (void)_reclaimGpuMemoryForAllocFailure {
++    if (_dev && nm_v2_device_address_space_lost(_dev)) { // giving memory back does not help
++        static std::atomic<bool> told{false};
++        if (!told.exchange(true)) nm_v2_oslog_err("%s", nm_v2_no_memory(_dev, @"no GPU memory any more").UTF8String);
++        return;
++    }
+     (void)[self _purgeVolatileResourcesForce:YES atNs:nm_v2_uptime_ns()];
+     [self _reapPendingSmallBufSlices];
+     [self _reapPendingOwnedBos];
+@@ -26334,7 +26345,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+         (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, csPoolBytes, &descPool, &descPoolOff);
+         if (!descPool || !descPool->_res.cpu_ptr) {
+             NMV2_LOCK(_cmdBuf) {
+-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate compute bindless pool");
++                _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, nm_v2_no_memory(nm_v2_dev_ptr(_cmdBuf->_device, nil), @"failed to allocate compute bindless pool"));
+             }
+             return;
+         }
+@@ -26520,7 +26531,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+             if (!vaBo || vaBo->_res.token_id == 0 || vaBo->_res.gpu_va == 0ULL) {
+                 NMV2_LOCK(_cmdBuf) {
+                     _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
+-                                                    @"compute buffer VA table staging BO alloc failed");
++                                                    nm_v2_no_memory(nm_v2_dev_ptr(_cmdBuf->_device, nil), @"compute buffer VA table staging BO alloc failed"));
+                 }
+                 return;
+             }
+@@ -28457,7 +28468,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+             __unsafe_unretained NMV2TransientBO *descPool = nil;
+             (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, &descPool, &descPoolOff);
+             if (!descPool || !descPool->_res.cpu_ptr) {
+-                [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate graphics bindless pool"];
++                [self _recordError:NM_V2_ERR_BACKEND message:nm_v2_no_memory(nm_v2_dev_ptr(_cmdBuf->_device, nil), @"failed to allocate graphics bindless pool")];
+                 return NO;
+             }
+             uint8_t *poolBase = (uint8_t *)descPool->_res.cpu_ptr + descPoolOff;
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 6b64437..2a7de78 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -90,6 +90,7 @@ typedef struct NmV2TelemetrySnapshot {
+ int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev);
+ void nm_v2_device_destroy(NmV2Device *dev);
+ uint32_t nm_v2_device_copy_last_error(NmV2Device *dev, char *buf, uint32_t buf_len);
++int32_t nm_v2_device_address_space_lost(NmV2Device *dev);
+ int32_t nm_v2_device_get_info(NmV2Device *dev, NmV2DeviceInfo *out_info);
+ int32_t nm_v2_device_memory_stats(NmV2Device *dev, NmV2MemoryStats *out_stats);
+ int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_snap);
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index f3d87ac..1f15f51 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -752,6 +752,10 @@ pub struct NmV2Device {
+     next_batch_id: AtomicU64,
+     /// Highest fence value already retired in `DeviceInner` (0-lock fast-path return for `nm_v2_wait_fence`).
+     retired_fence: AtomicU64,
++    /// When the kernel last refused to map memory because it took this program's address space out of use (after a page fault of its GPU work, for
++    /// one): nanoseconds after `created`, 0: never. Nothing can be mapped from then on, so it is only tried again now and then.
++    address_space_lost: AtomicU64,
++    created: std::time::Instant,
+     /// Immutable kernel wait-fence handle `(connect, selector)` for unlocked `WAIT_FENCE` syscalls.
+     #[cfg(all(target_os = "macos", not(test)))]
+     wait_fence_handle: Option<(u32, u32)>,
+@@ -768,7 +772,30 @@ pub struct NmV2Device {
+     inner: Mutex<DeviceInner>,
+ }
+ 
++const ADDRESS_SPACE_LOST: &str = "the kernel took this program's GPU address space out of use, as it does after a page fault of its GPU work; it needs a new start";
++
+ impl NmV2Device {
++    fn address_space_is_lost(&self) -> bool {
++        const PAUSE_NS: u64 = 100_000_000;
++        let at = self.address_space_lost.load(Ordering::Relaxed);
++        at != 0 && (self.created.elapsed().as_nanos() as u64).saturating_sub(at) < PAUSE_NS
++    }
++
++    fn note_lost_address_space(&self, e: &backend_xnu_adreno::XnuAdrenoError) -> bool {
++        const K_IORETURN_NOT_READY: i32 = 0xe000_02d8u32 as i32;
++        let lost = matches!(
++            e,
++            backend_xnu_adreno::XnuAdrenoError::IoKitError {
++                method: backend_xnu_adreno::abi::method::BO_MAP,
++                status: K_IORETURN_NOT_READY,
++            }
++        );
++        if lost {
++            self.address_space_lost.store((self.created.elapsed().as_nanos() as u64).max(1), Ordering::Relaxed);
++        }
++        lost
++    }
++
+     fn drain_pending_cpu_writes(&self, g: &mut DeviceInner) {
+         let toks = {
+             let Ok(mut pw) = self.pending_cpu_writes.lock() else {
+@@ -891,6 +918,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+         chip_id,
+         next_batch_id: AtomicU64::new(1),
+         retired_fence: AtomicU64::new(0),
++        address_space_lost: AtomicU64::new(0),
++        created: std::time::Instant::now(),
+         #[cfg(all(target_os = "macos", not(test)))]
+         wait_fence_handle,
+         #[cfg(all(target_os = "macos", not(test)))]
+@@ -995,6 +1024,15 @@ pub extern "C" fn nm_v2_device_destroy(dev: *mut NmV2Device) {
+     });
+ }
+ 
++/// 1 if the kernel took this program's GPU address space out of use a moment ago: giving memory back does not help then.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_address_space_lost(dev: *mut NmV2Device) -> i32 {
++    if dev.is_null() {
++        return 0;
++    }
++    i32::from(unsafe { &*dev }.address_space_is_lost())
++}
++
+ /// Copies the most recent FFI diagnostic detail string for `dev` into `buf` (NUL-terminated).
+ /// Returns the number of bytes copied excluding NUL (0 if empty or invalid args).
+ #[unsafe(no_mangle)]
+@@ -1459,6 +1497,9 @@ fn resource_alloc_impl(
+     };
+     const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+     let d = unsafe { &*dev };
++    if d.address_space_is_lost() {
++        return NM_V2_ERR_FAULT;
++    }
+     let (mut g, desc) = {
+         let Ok(mut g) = d.inner.lock() else {
+             return NM_V2_ERR_FAULT;
+@@ -1467,6 +1508,7 @@ fn resource_alloc_impl(
+         let alloc_res = match g.backend.allocate_or_import(&req) {
+             Ok(desc) => Ok(desc),
+             Err(e) => {
++                let lost = d.note_lost_address_space(&e);
+                 if let Some(tok) = g.backend.take_last_failed_rollback_token() {
+                     g.queue_failed_bo_free(tok);
+                     g.pending_ex_roots.insert(ex_root_key(tok));
+@@ -1483,7 +1525,11 @@ fn resource_alloc_impl(
+                         "allocate_or_import failed and rollback BO_FREE failed (tok={}): {:?}",
+                         tok.id, e
+                     );
+-                    return NM_V2_ERR_BACKEND;
++                    return if lost { NM_V2_ERR_FAULT } else { NM_V2_ERR_BACKEND };
++                }
++                if lost {
++                    g.last_error = ADDRESS_SPACE_LOST.into();
++                    return NM_V2_ERR_FAULT;
+                 }
+                 // 0-trap reclaim: retire GPU-completed fences, free PendingDestroy BOs, purge IB
+                 // pool, and retry quarantined frees before giving up or blocking on in-flight work.
+@@ -1497,6 +1543,7 @@ fn resource_alloc_impl(
+         match alloc_res {
+             Ok(desc) => (g, desc),
+             Err(e) => {
++                let lost = d.note_lost_address_space(&e);
+                 if let Some(tok) = g.backend.take_last_failed_rollback_token() {
+                     g.queue_failed_bo_free(tok);
+                     g.pending_ex_roots.insert(ex_root_key(tok));
+@@ -1513,7 +1560,11 @@ fn resource_alloc_impl(
+                         "allocate_or_import failed and rollback BO_FREE failed (tok={}): {:?}",
+                         tok.id, e
+                     );
+-                    return NM_V2_ERR_BACKEND;
++                    return if lost { NM_V2_ERR_FAULT } else { NM_V2_ERR_BACKEND };
++                }
++                if lost {
++                    g.last_error = ADDRESS_SPACE_LOST.into();
++                    return NM_V2_ERR_FAULT;
+                 }
+                 let is_import_alias_conflict = matches!(
+                     e,

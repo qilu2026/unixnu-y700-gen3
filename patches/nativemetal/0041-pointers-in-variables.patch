@@ -1,0 +1,355 @@
+SPDX-License-Identifier: MIT
+Written for this driver
+
+A struct of pointers copied out of memory, with one of them replaced only under a condition, lost the original on the other path: the kernel wrote
+to an address nobody had set, and the GPU hung or the program lost its address space. Pointers in copied structs are now kept in every slot, also
+at places known only while running, and called functions know what the callers' variables hold. If a variable still gets a pointer of a kind that
+was not expected, a kernel is translated again with every buffer as an address, and other functions end with an error, never with wrong code.
+
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 85a14fe..ae381bc 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -503,6 +503,8 @@ public:
+         : compiler_(compiler), cur_mod_(&mod), entry_(entry), opts_(opts),
+           cur_func_constants_(&opts.func_constants) {}
+ 
++    bool wants_addresses() const { return by_address_instead_; }
++
+     NirBuildOutput run() {
+         NirBuildOutput out;
+         if (!opts_.standalone_stitch_symbol.empty()) {
+@@ -680,7 +682,15 @@ private:
+         nir_variable *va_var = nullptr; // the address, for bases that are one
+         bool has_null_state = false;
+         std::vector<PointerRef> bases;
++        mutable const nir_loop *read_in = nullptr; // the outermost loop around its last reading
++        mutable size_t read_with = 0;              // the fewest bases that were known when it was read there
+     };
++    bool by_address_instead_ = false;
++    const nir_loop *outermost_loop() const {
++        const nir_loop *l = nullptr;
++        for (nir_cf_node *n = nir_cursor_current_block(b_.cursor)->cf_node.parent; n; n = n->parent) if (n->type == nir_cf_node_loop) l = nir_cf_node_as_loop(n);
++        return l;
++    }
+ 
+     std::map<std::pair<const AirModule *, uint32_t>, PointerRef> const_global_ptrs_;
+     std::map<std::pair<uint64_t, uint64_t>, uint32_t> inline_sampler_slot_by_raw_;
+@@ -929,6 +939,32 @@ private:
+         return sel;
+     }
+ 
++    // Memory in which pointers lie as addresses (argument buffers of tier 2).
++    static bool holds_addresses(const PointerRef &p) {
++        return !p.is_resource_array_ptr && (p.kind == PtrKind::ArgumentBuffer || p.kind == PtrKind::GlobalAddr || p.kind == PtrKind::DeviceBuffer ||
++                                            p.kind == PtrKind::ConstantBuffer || p.kind == PtrKind::ThreadgroupBuffer);
++    }
++    std::vector<uint64_t> pointer_places(const PointerRef &p) {
++        std::vector<uint64_t> places;
++        if (!p.local_var) collect_type_ptr_offsets(p.pointee_tid, 0u, places);
++        else if (const auto at = local_alloca_ptr_offsets_.find(p.local_var); at != local_alloca_ptr_offsets_.end()) places = at->second;
++        return places;
++    }
++
++    // Whether a pointer can be kept where one like `kept` is expected: "none" always can.
++    static bool fits(const PointerRef &kept, const PointerRef &p) {
++        if (p.kind == PtrKind::Invalid || p.kind == PtrKind::PredicatedOff || kept.kind == PtrKind::Invalid || (p.kind == PtrKind::Texture && p.is_null_tex)) return true;
++        if (kept.kind == PtrKind::Selected || p.kind == PtrKind::Selected) {
++            return kept.kind == p.kind && kept.sel_true && kept.sel_false && p.sel_true && p.sel_false && fits(*kept.sel_true, *p.sel_true) && fits(*kept.sel_false, *p.sel_false);
++        }
++        return ptr_same_storage_base(kept, p);
++    }
++    // Never go on with such a pointer: it would be read as one to somewhere else. With every buffer as an address (NM_AIR_BIG_BUFFERS) all are of one kind.
++    bool wrong_kind(const PointerRef &kept, const PointerRef &p) {
++        if (!opts_.big_buffers && has_buffer_va_table() && opts_.bindless) by_address_instead_ = true;
++        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "a variable for pointers of the kind " + kinds_of_choice(kept) + " gets one of the kind " + kinds_of_choice(p));
++    }
++
+     // Pointers that are plain 64-bit addresses: all count as one base, so the address itself has to be kept with them. A local variable
+     // keeps it in its own two words, where copies of the memory, also at a place known only at run time, take it along.
+     static bool keeps_address_words(const PointerRef &p) {
+@@ -979,6 +1015,10 @@ private:
+     PointerRef load_local_ptr_slot(const LocalPtrSlot &lps, uint32_t ptid, uint32_t res_tid = UINT32_MAX) {
+         PointerRef p{};
+         p.pointee_tid = ptid;
++        if (const nir_loop *loop = outermost_loop()) {
++            lps.read_with = lps.read_in == loop ? std::min(lps.read_with, lps.bases.size()) : lps.bases.size();
++            lps.read_in = loop;
++        }
+         if (lps.bases.empty()) {
+             p.kind = PtrKind::Invalid;
+             p.byte_offset = nir_imm_int(&b_, 0);
+@@ -1036,6 +1076,9 @@ private:
+         if (!collect_ptr_active_bases(p, lps.bases)) {
+             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeded max distinct storage bases");
+         }
++        if (lps.read_in && lps.read_with < lps.bases.size() && lps.read_in == outermost_loop()) { // the next round of the loop reads this one
++            return wrong_kind(lps.read_with ? lps.bases[0] : PointerRef{}, lps.bases.back());
++        }
+         if (p.null_tex_cond || p.is_null_tex || p.kind == PtrKind::Invalid) {
+             lps.has_null_state = true;
+         }
+@@ -1096,7 +1139,7 @@ private:
+                 return true;
+             }
+         }
+-        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "multi-base pointer PHI/spill received untracked storage base");
++        return wrong_kind(bases[0], p);
+     }
+ 
+     PointerRef build_selected_ptr_tree_rec(const std::vector<PointerRef> &bases,
+@@ -6559,6 +6602,33 @@ private:
+                 }
+             }
+ 
++            // Out of memory pointers come as addresses. The variable may hold others at the same place, so they are stored as pointers as well.
++            if (opts_.tier2_argbuf && dst_p.kind == PtrKind::LocalAlloca && dst_p.local_var && holds_addresses(src_p) && keeps_address_words(dst_p)) {
++                uint64_t start = 0;
++                const bool known = !dst_p.byte_offset || eval_const_u64(dst_p.byte_offset, start);
++                for (const uint64_t place : pointer_places(dst_p)) {
++                    nir_def *within = nir_imm_int(&b_, static_cast<int>(place - start));
++                    nir_if *copied = nullptr;
++                    if (!known) {
++                        within = nir_isub(&b_, nir_imm_int(&b_, static_cast<int>(place)), as_u32(dst_p.byte_offset));
++                        copied = nir_push_if(&b_, nir_ult_imm(&b_, within, nbytes >= 8u ? nbytes - 7u : 0u));
++                    } else if (place < start || place + 8u > start + nbytes) {
++                        continue;
++                    }
++                    nir_def *half[2];
++                    for (uint32_t h = 0; h < 2u; ++h) {
++                        PointerRef sp = src_p;
++                        nir_def *at = nir_iadd_imm(&b_, within, 4u * h);
++                        sp.byte_offset = sp.byte_offset ? nir_iadd(&b_, sp.byte_offset, sp.byte_offset->bit_size == 64 ? nir_u2u64(&b_, at) : at) : at;
++                        AirVal word;
++                        if (!lower_load(sp, i32_tid, 4, word)) return false;
++                        half[h] = word.ssa;
++                    }
++                    if (!store_local_ptr_slot(local_alloca_ptrs_[dst_p.local_var][place], address_pointer(nir_pack_64_2x32_split(&b_, half[0], half[1]), 0u, false).ptr, nullptr)) return false;
++                    if (copied) nir_pop_if(&b_, copied);
++                }
++            }
++
+             uint32_t off = 0;
+             if (nbytes > 1024u) { // long copies run in a loop
+                 nir_variable *at = nir_local_variable_create(b_.impl, glsl_uint_type(), "copy_at");
+@@ -10251,6 +10321,7 @@ private:
+         std::unordered_map<uint32_t, std::vector<PointerRef>> ptr_multi_bases;
+         std::unordered_set<uint32_t> ptr_maybe_null;
+         std::unordered_map<uint32_t, std::map<std::vector<uint32_t>, PrePtrSummary>> agg_ptr_fields;
++        std::unordered_map<uint32_t, uint64_t> arg_place; // an argument that points into a variable of a caller: how far in. None: known only at run time
+     };
+ 
+     static uint64_t pre_alloca_key(const PointerRef &p) {
+@@ -10531,7 +10602,7 @@ private:
+         std::unordered_set<uint32_t> known_alloca_roots;
+         std::unordered_set<uint32_t> known_argbuf_roots;
+         for (const auto &[vid, pr] : an.ptr_templates) {
+-            if (pr.kind == PtrKind::LocalAlloca) known_alloca_roots.insert(vid);
++            if (pr.kind == PtrKind::LocalAlloca && an.arg_place.count(vid)) known_alloca_roots.insert(vid);
+             if (pr.kind == PtrKind::ArgumentBuffer) known_argbuf_roots.insert(vid);
+         }
+         for (uint32_t bi = 0; bi < nbb; ++bi) {
+@@ -10552,6 +10623,12 @@ private:
+             }
+         }
+ 
++        // Whether a place known in advance, counted from `root`, is one in a variable: then counted from the start of the variable.
++        const auto in_variable = [&](uint32_t root, uint64_t &place) {
++            if (!known_alloca_roots.count(root)) return false;
++            if (const auto at = an.arg_place.find(root); at != an.arg_place.end()) place += at->second;
++            return true;
++        };
+         auto is_vid_maybe_null = [&](uint32_t vid) -> bool {
+             if (an.ptr_maybe_null.count(vid)) return true;
+             if (const AirConstant *c = cur_mod_->lookup_constant(&fn, vid)) {
+@@ -10684,6 +10761,18 @@ private:
+                     sub_an.agg_ptr_fields[callee_vid] = ait->second;
+                     arg_bits |= 8u;
+                 }
++                if (has_tp && tp.kind == PtrKind::LocalAlloca) {
++                    uint64_t place = 0u;
++                    bool fixed = false;
++                    uint32_t root = 0u;
++                    trace_const_ptr_chain(fn, caller_vid, 0u, place, fixed, root);
++                    if (fixed && in_variable(root, place)) {
++                        sub_an.arg_place[callee_vid] = place;
++                        append_u64_sig(memo_key, place);
++                    } else {
++                        append_u64_sig(memo_key, UINT64_MAX);
++                    }
++                }
+                 append_u64_sig(memo_key, (static_cast<uint64_t>(callee_vid) << 32) | arg_bits);
+                 if (has_tp) {
+                     append_ptr_ref_sig(memo_key, tp);
+@@ -10783,7 +10872,7 @@ private:
+                         bool is_const_off = false;
+                         uint32_t root_vid = 0u;
+                         trace_const_ptr_chain(fn, dst_vid, 0u, dst_bo, is_const_off, root_vid);
+-                        const bool exact_off = is_const_off && (known_alloca_roots.count(root_vid) != 0u);
++                        const bool exact_off = is_const_off && in_variable(root_vid, dst_bo);
+ 
+                         for (const auto &dp : dst_bases) {
+                             if (dp.kind != PtrKind::LocalAlloca) continue;
+@@ -10851,7 +10940,8 @@ private:
+                                 uint32_t dst_root = 0u, src_root = 0u;
+                                 trace_const_ptr_chain(fn, inst.operands[0], 0u, dst_bo, dst_const, dst_root);
+                                 trace_const_ptr_chain(fn, inst.operands[1], 0u, src_bo, src_const, src_root);
+-                                const bool dst_exact = dst_const && (known_alloca_roots.count(dst_root) != 0u);
++                                const bool dst_exact = dst_const && in_variable(dst_root, dst_bo);
++                                const bool src_known = src_const && in_variable(src_root, src_bo);
+                                 for (const auto &dp : dst_bases) {
+                                     if (dp.kind != PtrKind::LocalAlloca) continue;
+                                     const uint64_t dkey = pre_alloca_key(dp);
+@@ -10894,7 +10984,7 @@ private:
+                                             }
+                                         } else if (sp.kind == PtrKind::LocalAlloca) {
+                                             const uint64_t skey = pre_alloca_key(sp);
+-                                            const bool src_exact = src_const && (known_alloca_roots.count(src_root) != 0u) &&
++                                            const bool src_exact = src_known &&
+                                                                    !alloca_state.has_dyn_store.count(skey);
+                                             if (src_exact) {
+                                                 if (auto sit = alloca_state.slot_summaries.find(skey); sit != alloca_state.slot_summaries.end()) {
+@@ -10916,6 +11006,18 @@ private:
+                                                 if (alloca_state.has_dyn_store.insert(dkey).second) m = true;
+                                                 if (m) { note_alloca_mut(dp); changed = true; }
+                                             }
++                                        } else if (opts_.tier2_argbuf && holds_addresses(sp)) {
++                                            PrePtrSummary esum;
++                                            esum.tmpl.kind = PtrKind::GlobalAddr;
++                                            esum.has_tmpl = true;
++                                            collect_ptr_active_bases(esum.tmpl, esum.bases);
++                                            for (const uint64_t place : pointer_places(dp)) {
++                                                if (dst_exact && (place < dst_bo || place + 8u > dst_bo + nbytes)) continue;
++                                                bool m = false;
++                                                if (!merge_pre_summary(alloca_state.all_summaries[dkey], esum, m) ||
++                                                    !merge_pre_summary(alloca_state.slot_summaries[dkey][place], esum, m)) return false;
++                                                if (m) { note_alloca_mut(dp); changed = true; }
++                                            }
+                                         } else if (!opts_.tier2_argbuf && sp.kind == PtrKind::ArgumentBuffer && sp.argbuf_fields) {
+                                             for (const auto &f : *sp.argbuf_fields) {
+                                                 if (f.kind == AirArgKind::Unknown) continue;
+@@ -11052,8 +11154,20 @@ private:
+                                 bool is_const_off = false;
+                                 uint32_t root_vid = 0u;
+                                 trace_const_ptr_chain(fn, inst.operands[0], 0u, load_bo, is_const_off, root_vid);
+-                                const bool exact_off = is_const_off && (known_alloca_roots.count(root_vid) != 0u);
++                                const bool exact_off = is_const_off && in_variable(root_vid, load_bo);
+                                 for (const auto &base_p : src_bases) {
++                                    if (opts_.tier2_argbuf && holds_addresses(base_p)) {
++                                        PrePtrSummary esum;
++                                        esum.tmpl.kind = PtrKind::GlobalAddr;
++                                        esum.has_tmpl = true;
++                                        collect_ptr_active_bases(esum.tmpl, esum.bases);
++                                        for (const auto &path : ptr_paths) {
++                                            bool m = false;
++                                            if (!merge_pre_summary(dst_map[path.first], esum, m)) return false;
++                                            if (m) changed = true;
++                                        }
++                                        continue;
++                                    }
+                                     if (base_p.kind != PtrKind::LocalAlloca) continue;
+                                     const uint64_t akey = pre_alloca_key(base_p);
+                                     const bool use_slot = exact_off && !alloca_state.has_dyn_store.count(akey);
+@@ -11198,7 +11312,7 @@ private:
+                         bool is_const_off = false;
+                         uint32_t root_vid = 0u;
+                         trace_const_ptr_chain(fn, inst.operands[0], 0u, load_bo, is_const_off, root_vid);
+-                        const bool exact_alloca_off = is_const_off && (known_alloca_roots.count(root_vid) != 0u);
++                        const bool exact_alloca_off = is_const_off && in_variable(root_vid, load_bo);
+                         for (const auto &base_p : src_bases) {
+                             if (base_p.kind == PtrKind::BufferArray) {
+                                 const uint32_t ptid = (inst.type_id < cur_mod_->types.size() &&
+@@ -11457,6 +11571,35 @@ private:
+         return true;
+     }
+ 
++    // What the callers' variables hold that a called function can reach through its arguments, and through what lies in those variables.
++    bool know_variables(const std::unordered_map<uint32_t, AirVal> &vals, PreAllocaState &state) {
++        std::vector<PointerRef> next;
++        const std::function<bool(const AirVal &)> reach = [&](const AirVal &v) {
++            if (v.is_ptr && !collect_ptr_active_bases(v.ptr, next)) return false;
++            return std::all_of(v.agg.begin(), v.agg.end(), reach);
++        };
++        for (const auto &[vid, v] : vals) if (!reach(v)) return false;
++        std::unordered_set<const nir_variable *> seen;
++        for (size_t i = 0; i < next.size(); ++i) {
++            const PointerRef at = next[i];
++            if (at.kind != PtrKind::LocalAlloca || !at.local_var || !seen.insert(at.local_var).second) continue;
++            const auto held = local_alloca_ptrs_.find(at.local_var);
++            if (held == local_alloca_ptrs_.end()) continue;
++            const uint64_t key = pre_alloca_key(at);
++            for (const auto &[place, slot] : held->second) {
++                PrePtrSummary sum;
++                sum.bases = slot.bases;
++                sum.maybe_null = slot.has_null_state;
++                sum.has_tmpl = !slot.bases.empty();
++                if (sum.has_tmpl) sum.tmpl = slot.bases[0];
++                bool changed = false;
++                if (!merge_pre_summary(state.slot_summaries[key][place], sum, changed) || !merge_pre_summary(state.all_summaries[key], sum, changed)) return false;
++                for (const PointerRef &b : slot.bases) if (b.kind == PtrKind::LocalAlloca && !collect_ptr_active_bases(b, next, 4096u)) return false;
++            }
++        }
++        return true;
++    }
++
+     bool lower_function(const AirFunction &fn,
+                         std::unordered_map<uint32_t, AirVal> &vals,
+                         bool is_entry,
+@@ -11520,6 +11663,10 @@ private:
+         PreAllocaState pre_alloca;
+         for (const auto &[vid, av] : vals) {
+             if (av.is_ptr) {
++                if (av.ptr.kind == PtrKind::LocalAlloca) {
++                    uint64_t place = 0u;
++                    if (!av.ptr.byte_offset || eval_const_u64(av.ptr.byte_offset, place)) pre_an.arg_place[vid] = place;
++                }
+                 pre_an.ptr_templates[vid] = av.ptr;
+                 std::vector<PointerRef> bases;
+                 if (collect_ptr_active_bases(av.ptr, bases) && !bases.empty()) {
+@@ -11535,6 +11682,7 @@ private:
+                 if (!fmap.empty()) pre_an.agg_ptr_fields[vid] = std::move(fmap);
+             }
+         }
++        if (!is_entry && !know_variables(vals, pre_alloca)) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds 16 distinct storage bases");
+         std::unordered_set<const AirFunction *> pre_visiting;
+         pre_visiting.insert(&fn);
+         if (!run_ptr_prepass(fn, pre_an, pre_alloca, pre_visiting, 0u)) return false;
+@@ -11893,7 +12041,7 @@ private:
+                     return true;
+                 }
+             }
+-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "multi-base pointer PHI/spill received untracked storage base");
++            return wrong_kind(bases[0], p);
+         };
+         auto build_selected_ptr_tree = [&](auto &self,
+                                            const std::vector<PointerRef> &bases,
+@@ -11945,6 +12093,8 @@ private:
+                     ss.ptr_tmpl = tmpl;
+                     ss.has_ptr_tmpl = true;
+                     if (vid != 0u) ptr_templates[vid] = tmpl;
++                } else if (!(ss.base_id_var && ss.multi_bases.size() >= 2u) && !fits(*cur, dv.ptr)) {
++                    return wrong_kind(*cur, dv.ptr);
+                 }
+                 if (dv.ptr.null_tex_cond || dv.ptr.is_null_tex || dv.ptr.kind == PtrKind::Invalid) {
+                     ss.has_null_state = true;
+@@ -13640,8 +13790,18 @@ NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
+                                 const AirModule &mod,
+                                 const AirEntryPointMeta &entry,
+                                 const LoweringOptions &opts) {
+-    AirToNirLowerer lowerer(compiler, mod, entry, opts);
+-    return lowerer.run();
++    bool by_address = false;
++    {
++        AirToNirLowerer lowerer(compiler, mod, entry, opts);
++        NirBuildOutput out = lowerer.run();
++        by_address = lowerer.wants_addresses() && (out.status != NM_AIR_OK || !out.nir);
++        if (!by_address) return out;
++        if (out.nir) ralloc_free(out.nir);
++        std::fprintf(stderr, "[NM-AIR] %s: %s; translated again with every buffer as an address\n", entry.func_name.c_str(), out.error_detail.c_str());
++    }
++    LoweringOptions with = opts;
++    with.big_buffers = true;
++    return AirToNirLowerer(compiler, mod, entry, with).run();
+ }
+ 
+ #endif // NM_AIR_HAS_MESA

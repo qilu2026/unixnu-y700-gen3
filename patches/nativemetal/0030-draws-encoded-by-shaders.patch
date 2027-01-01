@@ -1,0 +1,1012 @@
+SPDX-License-Identifier: MIT
+Written for this driver. Packet and register numbers from Mesa 26.2.0-devel (85fda3b; a6xx.xml, adreno_pm4.xml; MIT).
+
+Draws that a kernel encodes into an indirect command buffer (render_command: draw_primitives, draw_indexed_primitives with 16 and 32-bit indices,
+reset), with inherited pipeline and buffers. The kernel writes the finished packets into the command buffer's memory and the pass calls them; a
+range may come from a buffer. A pass that does this draws straight into memory instead of tile by tile. Commands with a pipeline or buffers of
+their own, dispatches, patches and mesh draws encoded by a shader give an error that names them.
+Only with NATIVE_METAL_INDIRECT_COMMANDS=1; without it machine code and packets are the same as before.
+NATIVE_METAL_SLOTS_TRY is for looking for faults: 1 flush and wait before every call, 2 a draw without instances before it, 4 visibility override.
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+index 185f5db..a48b27c 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -62,6 +62,7 @@ struct LoweringOptions {
+     bool big_buffers = false; // NM_AIR_BIG_BUFFERS
+     bool ray_tracing = false; // NM_AIR_FLAG_RAY_TRACING
+     bool ray_hardware = false; // NM_AIR_FLAG_RAY_HARDWARE
++    bool draw_slots = false; // NM_AIR_FLAG_DRAW_SLOTS
+     bool ray_curves_unknown = false; // rays whose types of geometry are not known until the program runs can meet curves (see kRayCurvesAsked)
+     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
+     std::unordered_map<std::string, LinkedFunctionTarget> linked_functions;
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 43260fb..abf4c90 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -60,6 +60,7 @@ enum NmAirCompileFlags {
+     NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
+     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
+     NM_AIR_FLAG_RAY_TRACING      = 1u << 10, /* Lower ray tracing in kernels, vertex and fragment functions (cpp/ray); without it such shaders are refused */
++    NM_AIR_FLAG_DRAW_SLOTS       = 1u << 12, /* Kernels may encode draws (draw_slots.h); vertex functions keep the constants free that such draws write */
+     NM_AIR_FLAG_RAY_HARDWARE     = 1u << 11, /* Kernels ask the Adreno 750's ray tracing instruction where a structure has nodes for it (cpp/ray/HARDWARE.md) */
+ };
+ 
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index de1ff4d..20ab72d 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -37,7 +37,8 @@ constexpr size_t kMaxCacheFileBytes = 64u * 1024u * 1024u;
+ constexpr uint32_t kSemanticCompileFlagsMask =
+     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_RAY_TRACING | NM_AIR_FLAG_RAY_HARDWARE;
++    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_RAY_TRACING | NM_AIR_FLAG_RAY_HARDWARE |
++    NM_AIR_FLAG_DRAW_SLOTS;
+ 
+ std::atomic<uint64_t> g_tmp_seq{1};
+ 
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 89ccb4d..1947ed9 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -2,6 +2,7 @@
+ #include "air_to_nir_internal.hpp"
+ #include "exact_math.hpp"
+ #include "ray_walk.hpp"
++#include "draw_slots.h"
+ #include "ray_table.h"
+ #include "air_to_nir/bitcode_reader.hpp"
+ 
+@@ -348,6 +349,10 @@ static bool starts_with(const std::string &s, const char *prefix) {
+     return s.rfind(prefix, 0) == 0;
+ }
+ 
++static bool ends_with(const std::string &s, const char *sub) {
++    const size_t n = std::strlen(sub);
++    return s.size() >= n && s.compare(s.size() - n, n, sub) == 0;
++}
+ static bool contains(const std::string &s, const char *sub) {
+     return s.find(sub) != std::string::npos;
+ }
+@@ -5849,6 +5854,63 @@ private:
+         return ok;
+     }
+ 
++    // Draws that a kernel puts into an indirect command buffer (draw_slots.h). args[0] is the command buffer, args[1] the command.
++    bool lower_render_command(const std::string &name, const std::vector<AirVal> &args) {
++        namespace ds = draw_slots;
++        const bool reset = name == "air.reset_render_command", plain = name == "air.draw_primitives_render_command";
++        const std::string indexed = "air.draw_indexed_primitives_render_command.p";
++        const bool wide = ends_with(name, "i32");
++        if (!reset && !plain && !(starts_with(name, indexed.c_str()) && (wide || ends_with(name, "i16")))) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "a kernel encodes something else than draws that inherit pipeline and buffers: " + name);
++        if (args.size() < (reset ? 2u : plain ? 7u : 8u) || !args[0].is_ptr || !args[1].ssa) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed args");
++        AirVal at, indices;
++        if (!structure_address(args[0], at)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "indirect command buffer whose address is not known");
++        if (!reset && !plain && !structure_address(args[4], indices)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "index buffer of an encoded draw whose address is not known");
++        const auto u32 = [&](const AirVal &v) { return v.ssa ? nir_u2u32(&b_, v.ssa) : nullptr; };
++        const auto num = [&](uint32_t v) -> nir_def * { return nir_imm_int(&b_, static_cast<int>(v)); };
++        for (size_t i = 1; i < args.size(); ++i)
++            if (!args[i].ssa && !(i == 4u && !plain && !reset)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed args");
++        nir_def *index = u32(args[1]);
++        nir_def *w[ds::kSlotWords];
++        nir_def *draws = nullptr;
++        if (!reset) {
++            nir_def *type = u32(args[2]), *count = u32(args[plain ? 4 : 3]), *instances = u32(args[5]);
++            nir_def *base = u32(args[plain ? 3 : 6]), *first = u32(args[plain ? 6 : 7]);
++            nir_def *lo = num(0u), *hi = num(0u);
++            if (!plain) {
++                lo = nir_unpack_64_2x32_split_x(&b_, indices.ssa);
++                hi = nir_unpack_64_2x32_split_y(&b_, indices.ssa);
++            }
++            nir_def *kind = nir_iand_imm(&b_, nir_ushr(&b_, num(ds::kPrimitives), nir_ishl_imm(&b_, nir_umin(&b_, type, num(7u)), 2)), 15); // none beyond the known ones
++            ds::describe<nir_def *>(w, num, !plain, wide, nir_ior_imm(&b_, kind, plain ? ds::kDrawAuto : wide ? ds::kDraw32 : ds::kDraw16), count, lo, hi, instances, base, first);
++            draws = nir_iand(&b_, nir_ine_imm(&b_, count, 0), nir_iand(&b_, nir_ine_imm(&b_, instances, 0), nir_ult_imm(&b_, type, ds::kPrimitiveKinds)));
++        }
++        // Nothing is written through an empty handle or beyond the end.
++        nir_if *some = nir_push_if(&b_, nir_ine_imm(&b_, at.ssa, 0));
++        struct _nir_load_global_indices li{};
++        li.align_mul = 4u;
++        nir_def *size = _nir_build_load_global(&b_, 1, 32, nir_iadd_imm(&b_, at.ssa, ds::kCountAt), li);
++        nir_if *inside = nir_push_if(&b_, nir_ult(&b_, index, size));
++        nir_def *slot = nir_iadd(&b_, nir_iadd_imm(&b_, at.ssa, ds::kHeaderBytes), nir_u2u64(&b_, nir_imul_imm(&b_, index, ds::kSlotBytes)));
++        const auto store = [&](nir_def *v, uint32_t word) {
++            struct _nir_store_global_indices si{};
++            si.write_mask = (1u << v->num_components) - 1u;
++            si.align_mul = 16u;
++            _nir_build_store_global(&b_, v, nir_iadd_imm(&b_, slot, word * 4u), si);
++        };
++        if (draws) {
++            nir_if *any = nir_push_if(&b_, draws);
++            for (uint32_t i = 0; i < 28u; i += 4u) store(nir_vec4(&b_, w[i], w[i + 1u], w[i + 2u], w[i + 3u]), i); // the last four are skipped
++            nir_push_else(&b_, any);
++            store(num(ds::kEmpty), 0u);
++            nir_pop_if(&b_, any);
++        } else {
++            store(num(ds::kEmpty), 0u);
++        }
++        nir_pop_if(&b_, inside);
++        nir_pop_if(&b_, some);
++        return true;
++    }
++
+     bool lower_ray_intrinsic(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args, AirVal &out, bool &handled) {
+         handled = false;
+         if (!function_tables()) return true;
+@@ -6123,6 +6185,10 @@ private:
+             if (handled) return true;
+         }
+ 
++        if (opts_.draw_slots && entry_.stage == AirStage::Compute && starts_with(name, "air.") && contains(name, "_render_command") && !contains(name, "_render_command_")) {
++            return lower_render_command(name, args);
++        }
++
+         // No-op LLVM metadata/lifetime/hint intrinsics
+         if (starts_with(name, "llvm.lifetime.") || starts_with(name, "llvm.dbg.") ||
+             starts_with(name, "llvm.assume") || starts_with(name, "llvm.experimental.noalias") ||
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index eb48f24..90276a4 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -86,7 +86,8 @@ uint32_t last_bit_u32(uint32_t mask) {
+ constexpr uint32_t kHarvestSemanticFlagsMask =
+     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_RAY_TRACING | NM_AIR_FLAG_RAY_HARDWARE;
++    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_RAY_TRACING | NM_AIR_FLAG_RAY_HARDWARE |
++    NM_AIR_FLAG_DRAW_SLOTS;
+ 
+ std::mutex g_fc_harvest_mu;
+ std::unordered_set<std::string> g_fc_harvest_seen;
+@@ -618,6 +619,9 @@ uint32_t parse_mtl_data_type_name(const std::string &raw) {
+     if (s == "sampler") return kMtlDataSampler;
+     if (s.find("visible_function_table") != std::string::npos) return kMtlDataVft;
+     if (s.find("intersection_function_table") != std::string::npos) return kMtlDataIntersectionFunctionTable;
++    if (s == "compute_pipeline_state") return 78u; // MTLDataTypeComputePipeline, RenderPipeline, IndirectCommandBuffer
++    if (s == "render_pipeline_state") return 79u;
++    if (s == "command_buffer") return 80u;
+ 
+     auto match_mat = [](const std::string &n, const char *base, uint32_t base_id) -> uint32_t {
+         const size_t bl = std::strlen(base);
+@@ -1176,7 +1180,8 @@ struct ArgBufLayoutBuilder {
+                         } else if (ik == "air.sampler") {
+                             kind = NM_AIR_ARGBUF_SAMPLER; have_kind = true;
+                         } else if (ik == "air.visible_function_table" || ik == "air.instance_acceleration_structure" ||
+-                                   ik == "air.primitive_acceleration_structure" || ik == "air.intersection_function_table") {
++                                   ik == "air.primitive_acceleration_structure" || ik == "air.intersection_function_table" ||
++                                   ik == "air.command_buffer" || ik == "air.render_pipeline_state" || ik == "air.compute_pipeline_state") {
+                             kind = NM_AIR_ARGBUF_VFT; have_kind = true;
+                         } else if (ik == "air.indirect_constant") {
+                             kind = NM_AIR_ARGBUF_CONSTANT; have_kind = true;
+@@ -1701,6 +1706,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
+     lopts.ray_tracing = (req->flags & NM_AIR_FLAG_RAY_TRACING) != 0;
+     lopts.ray_hardware = lopts.ray_tracing && (req->flags & NM_AIR_FLAG_RAY_HARDWARE) != 0;
++    lopts.draw_slots = (req->flags & NM_AIR_FLAG_DRAW_SLOTS) != 0;
+     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
+     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
+     lopts.raster_sample_count = lopts.single_sample
+diff --git a/cpp/air-to-nir/src/draw_slots.h b/cpp/air-to-nir/src/draw_slots.h
+new file mode 100644
+index 0000000..250d7e3
+--- /dev/null
++++ b/cpp/air-to-nir/src/draw_slots.h
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: MIT
++// draw_slots.h - how a draw command lies in an indirect command buffer that shaders write (NATIVE_METAL_INDIRECT_COMMANDS=1).
++//
++// A header, then one slot of 32 words for each command. A slot holds the packets of one draw, word for word what emit_draw_primitives and
++// emit_draw_indexed_primitives (sysmem_3d.cpp) write for the same draw, so the command processor can run a range of slots as an indirect
++// buffer. The first word of an empty slot skips the rest. The shader that encodes a command writes the slot itself; nothing translates it later.
++//
++// Register and packet numbers: Mesa 26.2.0-devel (85fda3b), a6xx.xml and adreno_pm4.xml (MIT); sysmem_3d.cpp compares them when it is compiled.
++#pragma once
++#include <cstdint>
++
++namespace nm::draw_slots {
++
++constexpr uint32_t kHeaderBytes = 256u;     // of which:
++constexpr uint32_t kCountAt = 0u;           //   uint: number of slots
++constexpr uint32_t kOneAt = 4u;             //   uint: 1
++constexpr uint32_t kRangeAt = 16u;          //   uint[4]: the command processor's, when a range is read from a buffer
++constexpr uint32_t kSlotWords = 32u, kSlotBytes = kSlotWords * 4u;
++constexpr uint32_t kSlotsPerCall = 16384u;  // CP_INDIRECT_BUFFER counts words in 20 bits
++constexpr uint32_t kMaxRangedCommands = 32768u; // with a range from a buffer every command has a condition of its own
++
++// Base vertex and base instance are constants of the vertex shader from this vec4 on. ir3 always puts them there (ir3_alloc_driver_params:
++// first of all, not at 0, aligned to 4), and NM_AIR_FLAG_DRAW_SLOTS keeps the place free in shaders that do not use them.
++constexpr uint32_t kBasesVec4 = 4u, kBasesRoomVec4 = 4u;
++
++constexpr uint32_t odd(uint32_t v) { // pm4_odd_parity_bit
++    v ^= v >> 16; v ^= v >> 8; v ^= v >> 4;
++    return (~0x6996u >> (v & 15u)) & 1u;
++}
++constexpr uint32_t regs(uint32_t reg, uint32_t count) { return 0x40000000u | count | (odd(count) << 7) | (reg << 8) | (odd(reg) << 27); }
++constexpr uint32_t packet(uint32_t opcode, uint32_t count) { return 0x70000000u | count | (odd(count) << 15) | (opcode << 16) | (odd(opcode) << 23); }
++
++constexpr uint32_t kIndexOffset = regs(0xa00eu, 1u);        // VFD_INDEX_OFFSET
++constexpr uint32_t kInstanceStart = regs(0xa00fu, 1u);      // VFD_INSTANCE_START_OFFSET
++constexpr uint32_t kRestartIndex = regs(0x9803u, 1u);       // PC_RESTART_INDEX (a7xx)
++constexpr uint32_t kRestart = regs(0x9b00u, 1u);            // PC_CNTL (a7xx): bit 0
++constexpr uint32_t kRestartVpc = regs(0x9109u, 1u);         // VPC_PC_CNTL (a7xx): bit 0
++constexpr uint32_t kLoadBases = packet(50u, 7u);            // CP_LOAD_STATE6_GEOM
++constexpr uint32_t kLoadBasesWhat = 0x00604000u | kBasesVec4; // constants of the vertex shader, given here, one vec4
++constexpr uint32_t kDrawIndexed = packet(56u, 7u), kDraw = packet(56u, 3u); // CP_DRAW_INDX_OFFSET
++constexpr uint32_t kDraw16 = 0x500u, kDraw32 = 0x900u, kDrawAuto = 0x180u; // with USE_VISIBILITY; the kind of primitive is added
++constexpr uint32_t skip(uint32_t words) { return packet(16u, words); }    // CP_NOP
++constexpr uint32_t kEmpty = skip(kSlotWords - 1u);
++constexpr uint32_t kSkipOne = skip(0u); // a slot full of these is empty too, for filling with one value
++
++// MTLPrimitiveType (metal::primitive_type) -> pc_di_primtype, four bits each: point, line, line strip, triangle, triangle strip
++constexpr uint32_t kPrimitives = 0x64329u, kPrimitiveKinds = 5u;
++constexpr uint32_t primitive(uint32_t type) { return (kPrimitives >> (4u * type)) & 15u; }
++
++// Word I/O: the same description fills a slot on the CPU and makes the shader's code. W is a word, `ops` makes one out of a number.
++template <typename W, typename Constant>
++void describe(W (&w)[kSlotWords], Constant c, bool indexed, bool wide, W primitiveBits, W count, W indexLo, W indexHi, W instances, W base /* vertex */, W baseInstance) {
++    for (W &x : w) x = c(0u);
++    w[0] = c(kIndexOffset); w[1] = base;
++    w[2] = c(kInstanceStart); w[3] = baseInstance;
++    w[4] = c(kLoadBases); w[5] = c(kLoadBasesWhat); // w[6], w[7]: no address; w[8]: draw_id
++    w[9] = base; w[10] = baseInstance;
++    w[12] = c(kRestartIndex); w[13] = c(wide || !indexed ? 0xFFFFFFFFu : 0xFFFFu);
++    w[14] = c(kRestart); w[15] = c(indexed ? 1u : 0u);
++    w[16] = c(kRestartVpc); w[17] = c(indexed ? 1u : 0u);
++    w[18] = c(indexed ? kDrawIndexed : kDraw);
++    w[19] = primitiveBits; w[20] = instances; w[21] = count;
++    if (indexed) { // w[22]: first index, it is in the address
++        w[23] = indexLo; w[24] = indexHi; w[25] = count;
++        w[26] = c(skip(5u));
++    } else {
++        w[22] = c(skip(9u));
++    }
++}
++
++struct Draw {
++    bool indexed, wide;
++    uint32_t primitive, count, instances, base, baseInstance;
++    uint64_t indices;
++};
++inline void write(uint32_t *slot, const Draw &d) {
++    uint32_t w[kSlotWords];
++    describe<uint32_t>(w, [](uint32_t v) { return v; }, d.indexed, d.wide, (d.indexed ? (d.wide ? kDraw32 : kDraw16) : kDrawAuto) | primitive(d.primitive), d.count,
++                       (uint32_t)d.indices, (uint32_t)(d.indices >> 32), d.instances, d.base, d.baseInstance);
++    if (d.count == 0u || d.instances == 0u || d.primitive >= kPrimitiveKinds) w[0] = kEmpty;
++    for (uint32_t i = 0; i < kSlotWords; ++i) slot[i] = w[i];
++}
++
++} // namespace nm::draw_slots
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 167eece..851d1bd 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: MIT
++#include "draw_slots.h"
+ #include "air_to_nir_internal.hpp"
+ #include "air_to_nir/mtlb_parser.hpp"
+ 
+@@ -992,6 +993,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         sh_opts.real_wavesize = IR3_SINGLE_OR_DOUBLE;
+     }
+ 
++    const bool keep_bases = opts.draw_slots && entry.stage == AirStage::Vertex;
++    if (keep_bases) { // the draws that shaders encode always write base vertex and base instance there
++        uint32_t dwords = draw_slots::kBasesRoomVec4 * 4u;
++        ir3_alloc_driver_params(&sh_opts.const_allocs, &dwords, compiler, MESA_SHADER_VERTEX);
++    }
++
+     static const bool s_single_on_spill = []() {
+         const char *e = std::getenv("NM_AIR_CS_SINGLE_ON_SPILL");
+         return !e || !e[0] || e[0] != '0';
+@@ -1233,6 +1240,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+             ir3_const_can_upload(&cs->allocs, IR3_CONST_ALLOC_DRIVER_PARAMS, v->constlen)) {
+             refl.vs_driver_param_offset_vec4 = cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4;
+             refl.vs_driver_param_dwords = cs->num_driver_params;
++        } else if (keep_bases && cs && cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4 == draw_slots::kBasesVec4) {
++            refl.vs_driver_param_offset_vec4 = draw_slots::kBasesVec4;
++            refl.vs_driver_param_dwords = 4u;
++            refl.constlen_vec4s = std::max(refl.constlen_vec4s, draw_slots::kBasesVec4 + draw_slots::kBasesRoomVec4);
+         }
+ 
+         // Hard compile-time safety invariant (v8 / #403): on Adreno A6XX/A7XX, neither
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index d4c2ccc..5202279 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -581,6 +581,8 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type,
+                                           bool has_custom_restart_index = false,
+                                           uint32_t custom_restart_index = 0,
+                                           bool emit_prim_restart = true);
++// Commands that a shader has put into an indirect command buffer (cpp/air-to-nir/src/draw_slots.h).
++NmEmitStatus emit_draw_slots(IbWriter &writer, uint64_t slots_va, uint32_t count, uint64_t range_va, uint64_t header_va, bool sync);
+ NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
+                                            uint64_t indirect_va, uint32_t draw_count,
+                                            uint32_t stride, uint32_t vs_dp_dst_off = 0,
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 74fd78a..c2dfcc6 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -795,6 +795,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         uint32_t fb_tex_count = 0u;
+         std::vector<uint32_t> *fb_load_offsets = nullptr;
+         bool indirect_wfm_done = false;
++        bool slots_synced = false;
+         bool binning_only = false;
+         NmSysmemLrzState lrz{};
+         bool pipe_has_a2c_or_sample_shading = false;
+@@ -966,6 +967,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         return stack_n + static_cast<uint32_t>(heap_added.size());
+     };
+ 
++    // More for commands that a shader has written: emit_draw_slots.
++    const auto slots_dwords = [](const NmCommandRecord &c) -> uint32_t {
++        if ((c.inline_args[2] >> 32) == 0ULL) return 0u;
++        const uint32_t count = static_cast<uint32_t>(c.inline_args[1] >> 32);
++        return c.inline_args[3] == 0ULL ? 32u + 4u * (count / 16384u + 1u) : 96u + 18u * std::min(count, 32768u);
++    };
+     auto estimate_inner_cmd_dwords = [&](uint32_t idx) -> uint32_t {
+         const auto &c = commands[idx];
+         switch (c.opcode) {
+@@ -994,7 +1001,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             case NM_CMD_SET_FS_PREFETCH: return 16u;
+             case NM_CMD_DRAW_PRIMITIVES: return 38u;
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES: return 46u;
+-            case NM_CMD_DRAW_PRIMITIVES_INDIRECT: return 32u;
++            case NM_CMD_DRAW_PRIMITIVES_INDIRECT: return 32u + slots_dwords(c);
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: return 38u;
+             case NM_CMD_WAIT_FENCE:
+             case NM_CMD_SIGNAL_FENCE:
+@@ -1677,9 +1684,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint32_t prim_type = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+                 const uint32_t draw_count = static_cast<uint32_t>(c.inline_args[1] >> 32);
+                 const uint32_t stride = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
++                const bool slots = (c.inline_args[2] >> 32) != 0ULL; // draw_slots.h: commands that a shader has written
++                if (slots && record_only) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+-                    rs = dst_writer.ensure_budget(32u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(32u + oq_dw + slots_dwords(c), n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -1697,6 +1706,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     rs = ensure_oq_open_for_draw(dst_writer);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
++                if (slots) {
++                    const bool sync = !pstate.slots_synced;
++                    pstate.slots_synced = true;
++                    pstate.last_pr_valid = false; // the slots set it
++                    return emit_draw_slots(dst_writer, indirect_va, draw_count, c.inline_args[3], c.inline_args[4], sync);
++                }
+                 const uint32_t dst_off = pstate.vs_dp_dwords > 0u ? pstate.vs_dp_offset : 0u;
+                 const bool need_wfm = !pstate.indirect_wfm_done;
+                 pstate.indirect_wfm_done = true;
+@@ -1767,6 +1782,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             case NM_CMD_WAIT_FENCE:
+             case NM_CMD_SIGNAL_FENCE: {
+                 pstate.indirect_wfm_done = false;
++                pstate.slots_synced = false;
+                 // In-pass MTLFence updateFence:/waitForFence: synchronization (safe in Sysmem & GMEM replay).
+                 if (!record_only) {
+                     rs = dst_writer.ensure_budget(24, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+@@ -1776,6 +1792,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             }
+             case NM_CMD_BARRIER: {
+                 pstate.indirect_wfm_done = false;
++                pstate.slots_synced = false;
+                 const bool flush = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
+                 const bool inv = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
+                 const bool fb_fetch_only = (c.inline_args[0] == 1ULL);
+@@ -1812,6 +1829,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         return (v && v[0]) ? atoi(v) : -1;
+     }();
+ 
++    bool batch_runs_slots = false;
++    for (uint32_t c = 0; c < hdr.command_count && !batch_runs_slots; ++c) batch_runs_slots = commands[c].opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT && (commands[c].inline_args[2] >> 32) != 0ULL;
+     for (uint32_t ci = 0; ci < hdr.command_count; ++ci) {
+         const auto &cmd = commands[ci];
+         g_pm4_last_ci = ci;
+@@ -2140,6 +2159,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+ 
+                     NmA740GmemTilePlan plan{};
+                     uint32_t gmem_end_ci = hdr.command_count;
++                    if (rp.render_mode == NM_RENDER_MODE_GMEM && batch_runs_slots) {
++                        // Commands that a shader has written are run by a call, and what is drawn for each tile is called already.
++                        for (uint32_t j = ci + 1u; j < hdr.command_count && commands[j].opcode != NM_CMD_END_PASS; ++j) {
++                            if (commands[j].opcode != NM_CMD_DRAW_PRIMITIVES_INDIRECT || (commands[j].inline_args[2] >> 32) == 0ULL) continue;
++                            if (!can_fallback_to_sysmem(rp)) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                            rp.render_mode = NM_RENDER_MODE_SYSMEM;
++                            break;
++                        }
++                    }
+                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
+                         // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
+                         // MSAA 2x/4x with BLIT_EVENT_STORE fast resolve OR Mesa store_cp_blit)!
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index b3ca0d3..a5104e0 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -4,6 +4,7 @@
+ // `sheng-gpu-golden-capture/04_turnip_pm4_ir3/cffdump_decoded/07_api_boundary__pid2909__sub1.txt`.
+ // Uses Mesa 85fda3b36405 generated A7XX/A6XX pack builders exclusively — zero hand-rolled bitfields.
+ 
++#include "../../air-to-nir/src/draw_slots.h"
+ #include "pm4_a740/ib_writer.hpp"
+ #include "pm4_a740/ubwc_a740.h"
+ 
+@@ -4008,6 +4009,73 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type,
+     return writer.emit_pkt7(CP_DRAW_INDX_OFFSET, pkt, 7);
+ }
+ 
++// The numbers in draw_slots.h against Mesa's.
++static_assert(draw_slots::regs(REG_A6XX_VFD_INDEX_OFFSET, 1u) == draw_slots::kIndexOffset);
++static_assert(draw_slots::regs(REG_A6XX_VFD_INSTANCE_START_OFFSET, 1u) == draw_slots::kInstanceStart);
++static_assert(draw_slots::packet(CP_LOAD_STATE6_GEOM, 7u) == draw_slots::kLoadBases);
++static_assert(draw_slots::packet(CP_DRAW_INDX_OFFSET, 7u) == draw_slots::kDrawIndexed);
++static_assert(draw_slots::packet(CP_NOP, 0u) == draw_slots::kSkipOne);
++static_assert(draw_slots::primitive(0u) == DI_PT_POINTLIST && draw_slots::primitive(1u) == DI_PT_LINELIST && draw_slots::primitive(2u) == DI_PT_LINESTRIP &&
++              draw_slots::primitive(3u) == DI_PT_TRILIST && draw_slots::primitive(4u) == DI_PT_TRISTRIP);
++
++// Runs `count` slots of an indirect command buffer that a shader has written (draw_slots.h). In a pass that draws straight into memory only:
++// this is a call from the first level, and Mesa knows no second one. With `range_va`, {location, length} there says which of them count.
++NmEmitStatus emit_draw_slots(IbWriter &writer, uint64_t slots_va, uint32_t count, uint64_t range_va, uint64_t header_va, bool sync) {
++    namespace ds = draw_slots;
++    if (slots_va == 0 || (slots_va & 15u) != 0 || count == 0 || (range_va != 0 && (header_va == 0 || (range_va & 3u) != 0 || count > ds::kMaxRangedCommands))) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    NmEmitStatus st = NM_EMIT_OK;
++    // For looking for faults only. 1: flush and wait before every call, also if nothing seems to have been written; 2: a draw without instances
++    // before it, so that waiting draw states are loaded at this level; 4: the draws are not subject to the visibility stream.
++    static const int attempt = [] { const char *e = getenv("NATIVE_METAL_SLOTS_TRY"); return e ? atoi(e) : 0; }();
++    if (attempt & 1) writer.mark_dirty(IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH | IbWriter::NM_DIRTY_BLIT_CACHE | IbWriter::NM_DIRTY_IMAGE_WRITE);
++    if (attempt & 2) {
++        const uint32_t none[3] = {ds::kDrawAuto | ds::primitive(3u), 0u, 3u};
++        if ((st = writer.emit_pkt7(CP_DRAW_INDX_OFFSET, none, 3)) != NM_EMIT_OK) return st;
++    }
++    if (attempt & 4) {
++        const uint32_t on = 1u;
++        if ((st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &on, 1)) != NM_EMIT_OK) return st;
++    }
++    if (sync || range_va != 0 || (attempt & 1)) { // what the shader wrote must be in memory: the command processor does not look into the shaders' caches
++        st = writer.emit_a740_barrier(true, true, true);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++    }
++    const auto call = [&](uint64_t va, uint32_t slots) {
++        const uint32_t pkt[3] = {static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32), slots * ds::kSlotWords};
++        return writer.emit_pkt7(CP_INDIRECT_BUFFER, pkt, 3);
++    };
++    if (range_va == 0) {
++        for (uint32_t done = 0; done < count; done += ds::kSlotsPerCall) {
++            st = call(slots_va + uint64_t(done) * ds::kSlotBytes, std::min(count - done, ds::kSlotsPerCall));
++            if (st != NM_EMIT_OK) return st;
++        }
++        return NM_EMIT_OK;
++    }
++    // CP_COND_EXEC compares (reference - value) with wraparound. Command k counts if 2k+1 is ahead of 2*location and -(2k+1) ahead of
++    // -2*(location+length). Odd against even: whether equal numbers count, on which Mesa's two descriptions differ, does not matter.
++    const uint64_t from = header_va + ds::kRangeAt, to = from + 4u, sum = from + 8u, one = header_va + ds::kOneAt;
++    const auto add = [&](uint64_t dst, uint64_t a, uint64_t b, bool negative) {
++        const auto w0 = CP_MEM_TO_MEM_0(.neg_a = negative, .neg_b = negative, .wait_for_mem_writes = true);
++        const uint32_t pkt[7] = {static_cast<uint32_t>(w0.value), static_cast<uint32_t>(dst), static_cast<uint32_t>(dst >> 32), static_cast<uint32_t>(a),
++                                 static_cast<uint32_t>(a >> 32), static_cast<uint32_t>(b), static_cast<uint32_t>(b >> 32)};
++        return writer.emit_pkt7(CP_MEM_TO_MEM, pkt, 7);
++    };
++    if ((st = add(from, range_va, range_va, false)) != NM_EMIT_OK || (st = add(sum, range_va, range_va + 4u, false)) != NM_EMIT_OK ||
++        (st = add(to, sum, sum, true)) != NM_EMIT_OK || (st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0)) != NM_EMIT_OK ||
++        (st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0)) != NM_EMIT_OK) return st;
++    const auto only_if = [&](uint64_t value, uint32_t reference, uint32_t words) {
++        const uint32_t pkt[6] = {static_cast<uint32_t>(one), static_cast<uint32_t>(one >> 32), static_cast<uint32_t>(value), static_cast<uint32_t>(value >> 32), reference, words};
++        return writer.emit_pkt7(CP_COND_EXEC, pkt, 6);
++    };
++    for (uint32_t k = 0; k < count; ++k) {
++        if ((st = only_if(from, 2u * k + 1u, 7u + 4u)) != NM_EMIT_OK || (st = only_if(to, 0u - (2u * k + 1u), 4u)) != NM_EMIT_OK ||
++            (st = call(slots_va + uint64_t(k) * ds::kSlotBytes, 1u)) != NM_EMIT_OK) return st;
++    }
++    return NM_EMIT_OK;
++}
++
+ // Phase 3 Layer 6: Adreno 740 non-indexed indirect draw via CP_DRAW_INDIRECT_MULTI
+ // (INDIRECT_OP_NORMAL), matching Mesa 85fda3b36405 tu_cmd_buffer.cc:9257-9264 & fd6_draw.cc:178.
+ // Consumes standard 16B MTLDrawPrimitivesIndirectArguments {vertexCount, instanceCount, vertexStart, baseInstance}.
+diff --git a/objc/NativeAdrenoMetalV2/IndirectCommands.inc b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+index 06a0996..a4b8eb5 100644
+--- a/objc/NativeAdrenoMetalV2/IndirectCommands.inc
++++ b/objc/NativeAdrenoMetalV2/IndirectCommands.inc
+@@ -1,9 +1,14 @@
+ // SPDX-License-Identifier: MIT
+-// IndirectCommands.inc - part of NativeAdrenoMetalV2.mm: indirect command buffers whose commands the program encodes on the CPU.
+-// Only with NATIVE_METAL_INDIRECT_COMMANDS=1. A command is kept as what the program asked for. Executing a range replays it through the
+-// encoder's own methods, so a command draws exactly as the same call would, and encoders that execute none do nothing else than before.
+-// The program may not change a command between executing it and committing: the GPU would see the change, the replay has not. That gives an
+-// error at commit, never the old picture. Not here: commands encoded by shaders, ranges read from a buffer, patches, mesh functions.
++// IndirectCommands.inc - part of NativeAdrenoMetalV2.mm: indirect command buffers. Only with NATIVE_METAL_INDIRECT_COMMANDS=1.
++//
++// Two kinds of life. As long as no shader has the handle of a command buffer, a command is kept as what the program asked for, and executing a
++// range replays it through the encoder's own methods: a command draws exactly as the same call would, and encoders that execute none do nothing
++// else than before. The program may not change a command between executing it and committing: the GPU would see the change, the replay has not.
++// That gives an error at commit, never the old picture.
++// From the moment a shader may write to it (nm_v2_indirect_handle), the commands are what lies in memory: packets that the shader puts there
++// (cpp/air-to-nir/src/draw_slots.h) and that the pass calls. Only draws that inherit pipeline and buffers; everything else is refused when the
++// shader is translated, or gives an error when it is executed.
++// Not here: dispatches encoded by shaders, patches, mesh functions.
+ 
+ enum : uint8_t { kNMV2IndirectNothing, kNMV2IndirectDraw, kNMV2IndirectDrawIndexed, kNMV2IndirectGroups, kNMV2IndirectThreads };
+ static const NSUInteger kNMV2IndirectMaxCommands = 1u << 20;
+@@ -20,6 +25,7 @@ struct NMV2IndirectCommand {
+     // What it does
+     uint8_t kind = kNMV2IndirectNothing;
+     BOOL barrier = NO;
++    BOOL states = NO; // depth, culling and the like were set for it
+     id pipeline = nil;
+     std::vector<NMV2IndirectBinding> bindings;
+     std::vector<std::pair<uint8_t, NSUInteger>> groupMemory;
+@@ -52,6 +58,8 @@ struct NMV2IndirectSlot {
+     MTLIndirectCommandBufferDescriptor *_descriptor;
+     std::vector<std::unique_ptr<NMV2IndirectSlot>> _slots; // empty until first used
+     uint64_t _now;
++    uint32_t *_memory; // of a render command buffer: draw_slots.h
++    BOOL _handed;      // a shader may have its address: what lies in _memory counts
+ }
+ @end
+ @implementation NMV2IndirectContents
+@@ -75,12 +83,35 @@ static void nm_v2_indirect_touch(NMV2IndirectContents *c, NMV2IndirectSlot &slot
+         slot.changed = c->_now;
+     }
+ }
++static bool nm_v2_indirect_is_plain(const NMV2IndirectCommand &c) { // can be said in a slot
++    return !c.problem && !c.pipeline && !c.barrier && !c.states && c.bindings.empty();
++}
++// The command as packets, for a command buffer that shaders write too. The lock is held.
++static void nm_v2_indirect_put(NMV2IndirectContents *c, NSUInteger index) {
++    using namespace nm::draw_slots;
++    const NMV2IndirectSlot *slot = c->_slots[index].get();
++    uint32_t *at = c->_memory + kHeaderBytes / 4u + index * kSlotWords;
++    Draw d{};
++    if (slot && nm_v2_indirect_is_plain(slot->command) && slot->command.kind != kNMV2IndirectNothing) {
++        const NMV2IndirectCommand &command = slot->command;
++        d.indexed = command.kind == kNMV2IndirectDrawIndexed;
++        d.wide = command.indexType == MTLIndexTypeUInt32;
++        d.primitive = (uint32_t)command.primitive;
++        d.count = (uint32_t)command.count;
++        d.instances = (uint32_t)command.instances;
++        d.base = d.indexed ? (uint32_t)command.baseVertex : (uint32_t)command.start;
++        d.baseInstance = (uint32_t)command.baseInstance;
++        if (d.indexed) d.indices = command.indexBuffer->_res.gpu_va + command.indexOffset;
++    }
++    write(at, d);
++}
+ template <typename Change> static void nm_v2_indirect_change(NMV2IndirectContents *c, NSUInteger index, Change change) {
+     NMV2_LOCK_RAW(c->_lock) {
+         std::unique_ptr<NMV2IndirectSlot> &slot = c->_slots[index];
+         if (!slot) slot.reset(new NMV2IndirectSlot());
+         nm_v2_indirect_touch(c, *slot, nil);
+         change(slot->command);
++        if (c->_handed) nm_v2_indirect_put(c, index);
+     }
+ }
+ static void nm_v2_indirect_reset(NMV2IndirectContents *c, NSRange range, NMV2CommandBuffer *by) {
+@@ -92,6 +123,7 @@ static void nm_v2_indirect_reset(NMV2IndirectContents *c, NSRange range, NMV2Com
+             c->_slots[i]->command = NMV2IndirectCommand();
+             nm_v2_indirect_touch(c, *c->_slots[i], by);
+         }
++        if (c->_handed && !by) for (NSUInteger i = range.location; i < NSMaxRange(range); ++i) nm_v2_indirect_put(c, i);
+     }
+ }
+ static void nm_v2_indirect_problem(NMV2IndirectCommand &command, NSString *problem) {
+@@ -114,6 +146,7 @@ static void nm_v2_indirect_bind(NMV2IndirectContents *c, NSUInteger at, id<MTLBu
+ 
+ @implementation NMV2IndirectCommandBuffer
+ + (const char *)nmV2ReferenceIOGPUClassName { return nullptr; }
++- (MTLResourceID)gpuResourceID { return MTLResourceID{nm_v2_indirect_handle(self)}; }
+ - (NSUInteger)size {
+     NMV2IndirectContents *c = nm_v2_indirect_contents(self);
+     return c->_slots.size();
+@@ -198,12 +231,12 @@ static void nm_v2_indirect_bind(NMV2IndirectContents *c, NSUInteger at, id<MTLBu
+ - (void)drawMeshThreads:(MTLSize)grid threadsPerObjectThreadgroup:(MTLSize)object threadsPerMeshThreadgroup:(MTLSize)mesh { NMV2_INDIRECT_KEEP(nm_v2_indirect_problem(command, @"draws with a mesh function: not supported")); }
+ - (void)setBarrier { NMV2_INDIRECT_KEEP(command.barrier = YES); }
+ - (void)clearBarrier { NMV2_INDIRECT_KEEP(command.barrier = NO); }
+-- (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState { NMV2_INDIRECT_KEEP(command.depthStencil = depthStencilState); }
+-- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp { NMV2_INDIRECT_KEEP(command.depthBias = depthBias; command.slopeScale = slopeScale; command.biasClamp = clamp); }
+-- (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode { NMV2_INDIRECT_KEEP(command.clipMode = depthClipMode); }
+-- (void)setCullMode:(MTLCullMode)cullMode { NMV2_INDIRECT_KEEP(command.cull = cullMode); }
+-- (void)setFrontFacingWinding:(MTLWinding)winding { NMV2_INDIRECT_KEEP(command.winding = winding); }
+-- (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode { NMV2_INDIRECT_KEEP(command.fill = fillMode); }
++- (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState { NMV2_INDIRECT_KEEP(command.states = YES; command.depthStencil = depthStencilState); }
++- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp { NMV2_INDIRECT_KEEP(command.states = YES; command.depthBias = depthBias; command.slopeScale = slopeScale; command.biasClamp = clamp); }
++- (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode { NMV2_INDIRECT_KEEP(command.states = YES; command.clipMode = depthClipMode); }
++- (void)setCullMode:(MTLCullMode)cullMode { NMV2_INDIRECT_KEEP(command.states = YES; command.cull = cullMode); }
++- (void)setFrontFacingWinding:(MTLWinding)winding { NMV2_INDIRECT_KEEP(command.states = YES; command.winding = winding); }
++- (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode { NMV2_INDIRECT_KEEP(command.states = YES; command.fill = fillMode); }
+ - (void)reset { nm_v2_indirect_reset(_contents, NSMakeRange(_index, 1), nil); }
+ @end
+ 
+@@ -260,16 +293,38 @@ static id<MTLIndirectCommandBuffer> nm_v2_new_indirect_command_buffer(id<MTLDevi
+         nm_v2_oslog_err("indirect command buffer refused: command types 0x%lx", (unsigned long)types);
+         return nil;
+     }
+-    id<MTLBuffer> buffer = [device newBufferWithLength:256 options:MTLResourceStorageModeShared]; // so that it can be named to an encoder like any buffer
+-    if (!buffer || object_getClass(buffer) != [NMV2Buffer class]) return nil;
++    // A buffer, so that it can be named to an encoder and to a shader like any other.
++    const NSUInteger bytes = nm::draw_slots::kHeaderBytes + ((types & render) ? count * nm::draw_slots::kSlotBytes : 0u);
++    id<MTLBuffer> buffer = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
++    if (!buffer || !buffer.contents || object_getClass(buffer) != [NMV2Buffer class]) return nil;
+     NMV2IndirectContents *c = [[NMV2IndirectContents alloc] init];
+     c->_descriptor = [descriptor copy];
+     c->_slots.resize(count);
++    c->_memory = (types & render) ? (uint32_t *)buffer.contents : nullptr;
+     objc_setAssociatedObject(buffer, &kNMV2IndirectContentsKey, c, OBJC_ASSOCIATION_RETAIN);
+     object_setClass(buffer, [NMV2IndirectCommandBuffer class]);
+     return (id<MTLIndirectCommandBuffer>)buffer;
+ }
+ 
++static BOOL nm_v2_indirect_hand(NMV2IndirectContents *c) {
++    if (!c || !c->_memory) return NO;
++    NMV2_LOCK_RAW(c->_lock) {
++        if (!c->_handed) {
++            c->_memory[nm::draw_slots::kCountAt / 4u] = (uint32_t)c->_slots.size();
++            c->_memory[nm::draw_slots::kOneAt / 4u] = 1u;
++            for (NSUInteger i = 0; i < c->_slots.size(); ++i) nm_v2_indirect_put(c, i);
++            c->_handed = YES;
++        }
++    }
++    return YES;
++}
++static uint64_t nm_v2_indirect_handle(id buffer) {
++    NMV2IndirectContents *c = nm_v2_indirect_contents(buffer);
++    if (!c) return 0ULL;
++    if (!nm_v2_indirect_hand(c)) nm_v2_oslog_err("indirect commands: a shader gets a command buffer for dispatches: not supported");
++    return ((NMV2Buffer *)buffer)->_res.gpu_va;
++}
++
+ static void nm_v2_indirect_error(NMV2CommandBuffer *commands, int32_t code, NSString *message) {
+     nm_v2_oslog_err("indirect commands: %s", message.UTF8String ?: "");
+     if (!commands) return;
+@@ -279,7 +334,7 @@ static void nm_v2_indirect_error(NMV2CommandBuffer *commands, int32_t code, NSSt
+ }
+ // The commands as they are now have been put into `commands`. The lock is held.
+ static void nm_v2_indirect_used(NMV2CommandBuffer *commands, NMV2IndirectContents *c, NSRange range) {
+-    commands->_indirectUses.push_back({c, range, c->_now});
++    if (!c->_handed) commands->_indirectUses.push_back({c, range, c->_now});
+ }
+ // At commit: has the program, or a blit command of another command buffer, changed since what was replayed?
+ static void nm_v2_indirect_check(NMV2CommandBuffer *commands) {
+@@ -317,11 +372,54 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+     return [NSString stringWithFormat:@"indirect command %lu %@", (unsigned long)index, problem];
+ }
+ 
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wobjc-protocol-method-implementation"
+ @implementation NMV2RenderCommandEncoder (IndirectCommands)
++// The commands that lie in memory. With `from`, {location, length} there says which.
++- (void)_executeSlots:(id<MTLIndirectCommandBuffer>)buffer contents:(NMV2IndirectContents *)c range:(NSRange)range from:(NMV2Buffer *)from offset:(NSUInteger)offset {
++    MTLIndirectCommandBufferDescriptor *d = c->_descriptor;
++    NSString *problem = nil;
++    if (!d.inheritDepthStencilState || !d.inheritDepthBias || !d.inheritDepthClipMode || !d.inheritCullMode || !d.inheritFrontFacingWinding || !d.inheritTriangleFillMode) {
++        problem = @"indirect commands that a shader may write, with depth, culling or fill states of their own: not supported";
++    } else if (!_pipeline) {
++        problem = @"indirect commands that a shader may write need a pipeline of the encoder: one of their own is not supported";
++    } else if (!_pipeline->_hasExt2 || _pipeline->_ext2.vs_driver_param_dwords == 0u || _pipeline->_ext2.vs_driver_param_offset_vec4 != nm::draw_slots::kBasesVec4) {
++        problem = @"the pipeline has no place for the base vertex of indirect commands";
++    } else if (from && range.length > nm::draw_slots::kMaxRangedCommands) {
++        problem = @"a range from a buffer, for an indirect command buffer of more than 32768 commands: not supported";
++    }
++    if (!problem) {
++        NMV2_LOCK_RAW(c->_lock) {
++            for (NSUInteger at = range.location; at < NSMaxRange(range) && !problem; ++at) {
++                const NMV2IndirectSlot *slot = c->_slots[at].get();
++                if (slot && !nm_v2_indirect_is_plain(slot->command)) problem = nm_v2_indirect_what(at, slot->command.problem ?: @"has a pipeline, buffers or states of its own, in a command buffer that a shader may write or with a range from a buffer: not supported");
++            }
++        }
++    }
++    if (problem) return [self _recordError:NM_V2_ERR_UNSUPPORTED message:problem];
++    if (![self _flushDrawState]) return;
++    if (from && from->_physRange.byteExtent != 0ULL) {
++        _scratchPhysAcc.clear();
++        nm_v2_append_buffer_subrange_access(_scratchPhysAcc, from, (uint64_t)offset, 8ULL, NO);
++        if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) return;
++    }
++    __unsafe_unretained NMV2Buffer *commands = (NMV2Buffer *)buffer;
++    nm_v2_cb_retain_fast(_cmdBuf, commands);
++    if (from) nm_v2_cb_retain_fast(_cmdBuf, from);
++    const NmV2ResourceInfo &a = commands->_res;
++    const NmV2ResourceInfo none{}, &b = from ? from->_res : none;
++    const int32_t rc = nm_v2_batch_draw_slots(_cmdBuf->_batch, a.token_id, a.token_generation, a.token_kind, a.token_flags, (uint32_t)range.location, (uint32_t)range.length,
++                                              b.token_id, b.token_generation, b.token_kind, b.token_flags, (uint64_t)offset);
++    if (rc != NM_V2_OK) return [self _recordError:rc message:@"nm_v2_batch_draw_slots failed"];
++    _hasDrawnInPass = YES;
++    _cmdBuf->_diagDrawCount += 1u;
++    _cmdBuf->_hasGpuCommands = YES;
++}
+ - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+     if (!buffer || range.length == 0 || _ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return;
+     NMV2IndirectContents *c = nm_v2_indirect_open(_cmdBuf, buffer, range, NO);
+     if (!c) return;
++    if (c->_handed) return [self _executeSlots:buffer contents:c range:range from:nil offset:0];
+     MTLIndirectCommandBufferDescriptor *d = c->_descriptor;
+     const BOOL ownPipeline = !d.inheritPipelineState, ownBuffers = !d.inheritBuffers, ownDepth = !d.inheritDepthStencilState, ownBias = !d.inheritDepthBias,
+                ownClip = !d.inheritDepthClipMode, ownCull = !d.inheritCullMode, ownWinding = !d.inheritFrontFacingWinding, ownFill = !d.inheritTriangleFillMode;
+@@ -424,8 +522,14 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+     }
+ }
+ - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer indirectBuffer:(id<MTLBuffer>)rangeBuffer indirectBufferOffset:(NSUInteger)offset {
+-    (void)rangeBuffer; (void)offset;
+-    if (buffer) nm_v2_indirect_error(_cmdBuf, NM_V2_ERR_UNSUPPORTED, @"a range of indirect commands that is read from a buffer: not supported");
++    if (!buffer || _ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return;
++    NMV2IndirectContents *c = nm_v2_indirect_contents(buffer);
++    __unsafe_unretained NMV2Buffer *from = nm_v2_as_buffer(rangeBuffer);
++    if (!c || !from || (offset & 3u) != 0 || offset > from->_length || 8u > from->_length - offset || from->_res.token_id == 0) {
++        return nm_v2_indirect_error(_cmdBuf, NM_V2_ERR_INVALID_ARG, @"executeCommandsInBuffer: not an indirect command buffer, or a range beyond the end of its buffer");
++    }
++    if (!nm_v2_indirect_open(_cmdBuf, buffer, NSMakeRange(0, c->_slots.size()), NO)) return;
++    if (nm_v2_indirect_hand(c)) [self _executeSlots:buffer contents:c range:NSMakeRange(0, c->_slots.size()) from:from offset:offset];
+ }
+ @end
+ 
+@@ -519,6 +623,10 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+     NMV2IndirectContents *c = nm_v2_indirect_contents(buffer);
+     if (!c || !nm_v2_indirect_holds(c, range)) return nm_v2_indirect_error(_cmdBuf, NM_V2_ERR_INVALID_ARG, @"resetCommandsInBuffer: beyond the end, or not an indirect command buffer");
+     nm_v2_indirect_reset(c, range, _cmdBuf);
++    if (c->_handed) {
++        [self fillBuffer:(id<MTLBuffer>)buffer range:NSMakeRange(nm::draw_slots::kHeaderBytes + range.location * nm::draw_slots::kSlotBytes, range.length * nm::draw_slots::kSlotBytes) pattern4:nm::draw_slots::kSkipOne];
++        return;
++    }
+     NMV2_LOCK_RAW(c->_lock) { nm_v2_indirect_used(_cmdBuf, c, range); }
+ }
+ - (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source sourceRange:(NSRange)sourceRange destination:(id<MTLIndirectCommandBuffer>)destination destinationIndex:(NSUInteger)destinationIndex {
+@@ -528,6 +636,12 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+     if (!from || !to || !nm_v2_indirect_holds(from, sourceRange) || !nm_v2_indirect_holds(to, target)) return nm_v2_indirect_error(_cmdBuf, NM_V2_ERR_INVALID_ARG, @"copyIndirectCommandBuffer: beyond the end, or not an indirect command buffer");
+     MTLIndirectCommandBufferDescriptor *a = from->_descriptor, *b = to->_descriptor;
+     if (a.commandTypes != b.commandTypes || a.inheritPipelineState != b.inheritPipelineState || a.inheritBuffers != b.inheritBuffers) return nm_v2_indirect_error(_cmdBuf, NM_V2_ERR_INVALID_ARG, @"copyIndirectCommandBuffer: between command buffers of different descriptors");
++    if (from->_handed || to->_handed) {
++        nm_v2_indirect_hand(from);
++        nm_v2_indirect_hand(to);
++        const auto place = [](NSUInteger index) { return nm::draw_slots::kHeaderBytes + index * nm::draw_slots::kSlotBytes; };
++        if (sourceRange.length) [self copyFromBuffer:(id<MTLBuffer>)source sourceOffset:place(sourceRange.location) toBuffer:(id<MTLBuffer>)destination destinationOffset:place(destinationIndex) size:sourceRange.length * nm::draw_slots::kSlotBytes];
++    }
+     std::vector<NMV2IndirectCommand> commands(sourceRange.length);
+     NMV2_LOCK_RAW(from->_lock) {
+         for (NSUInteger i = 0; i < sourceRange.length; ++i) if (from->_slots[sourceRange.location + i]) commands[i] = from->_slots[sourceRange.location + i]->command;
+@@ -549,3 +663,4 @@ static NSString *nm_v2_indirect_what(NSUInteger index, NSString *problem) {
+     if (!c || !nm_v2_indirect_holds(c, range)) nm_v2_indirect_error(_cmdBuf, NM_V2_ERR_INVALID_ARG, @"optimizeIndirectCommandBuffer: beyond the end, or not an indirect command buffer");
+ }
+ @end
++#pragma clang diagnostic pop
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 11bea4e..44f5acb 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -327,6 +327,7 @@ static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
+     return sTimeoutNs;
+ }
+ 
++#include "../../cpp/air-to-nir/src/draw_slots.h"
+ #include "../../cpp/air-to-nir/src/ray_table.h"
+ #if !defined(NM_V2_NO_AIR_COMPILER) && __has_include("../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h")
+ #define NM_V2_HAS_AIR_COMPILER 1
+@@ -8426,6 +8427,7 @@ @interface NMV2IndirectComputeCommand : NMV2Object <MTLIndirectComputeCommand> {
+ static id<MTLIndirectCommandBuffer> nm_v2_new_indirect_command_buffer(id<MTLDevice> device, MTLIndirectCommandBufferDescriptor *descriptor, NSUInteger count);
+ @class NMV2CommandBuffer;
+ static void nm_v2_indirect_check(NMV2CommandBuffer *commands);
++static uint64_t nm_v2_indirect_handle(id buffer); // for a shader: from now on its commands are those in memory (draw_slots.h)
+ 
+ // Ray tracing (RayTracing.inc), only in the apps the user chose and in processes started with NATIVE_METAL_RAY_TRACING=1 (RayApps.h).
+ @interface NMV2AccelerationStructure : NMV2Buffer <MTLAccelerationStructure>
+@@ -15924,6 +15926,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         if (sTier2ArgbufEnv || (airDev && [airDev argumentBuffersSupport] == MTLArgumentBuffersTier2)) {
+             req.flags |= NM_AIR_FLAG_TIER2_ARGBUF;
+         }
++        if (nm_v2_indirect_commands() && (fn->_functionType == MTLFunctionTypeVertex || fn->_functionType == MTLFunctionTypeKernel)) {
++            req.flags |= NM_AIR_FLAG_DRAW_SLOTS;
++        }
+         if (nm_v2_ray_tracing_enabled()) {
+             req.flags |= NM_AIR_FLAG_RAY_TRACING;
+             if (nm_v2_ray_hardware_enabled(fn->_device)) req.flags |= NM_AIR_FLAG_RAY_HARDWARE;
+@@ -17147,6 +17152,7 @@ - (void)dealloc {
+             fcBuf.empty() ? nullptr : fcBuf.data(), (uint32_t)fcBuf.size(), &inspected);
+         if (st != NM_AIR_OK || inspected.layout_count == 0u || !inspected.layouts) {
+             nm_air_free_inspected_argument_buffer(&inspected);
++            nm_v2_oslog_err("no argument encoder for buffer %u of %s: its layout is not understood", (unsigned)bufferIndex, fnName.UTF8String ?: "?");
+             return nil;
+         }
+         auto table = std::make_shared<NMV2ArgBufTable>();
+@@ -17519,8 +17525,7 @@ - (void)setComputePipelineStates:(const id<MTLComputePipelineState> __nullable [
+     }
+ }
+ - (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer atIndex:(NSUInteger)index {
+-    (void)indirectCommandBuffer;
+-    [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
++    [self _writeHandle:nm_v2_indirect_handle(indirectCommandBuffer) expectedKind:kNMV2ArgBufVft atIndex:index];
+ }
+ - (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __nullable [__nonnull])buffers withRange:(NSRange)range {
+     for (NSUInteger i = 0; i < range.length; ++i) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 32013fe..6b64437 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -603,6 +603,11 @@ int32_t nm_v2_batch_dispatch_compute_indirect(NmV2CommandBatch *batch,
+                                               uint32_t bound_count,
+                                               const uint8_t *push_consts,
+                                               uint32_t push_const_bytes);
++/* Runs commands that a shader has put into an indirect command buffer (cpp/air-to-nir/src/draw_slots.h). range_id 0: first .. first + count;
++ * otherwise {location, length} at range_offset says which of the `count` commands from 0 on. */
++int32_t nm_v2_batch_draw_slots(NmV2CommandBatch *batch, uint64_t icb_id, uint32_t icb_gen, uint16_t icb_kind, uint16_t icb_flags,
++                               uint32_t first, uint32_t count, uint64_t range_id, uint32_t range_gen, uint16_t range_kind,
++                               uint16_t range_flags, uint64_t range_offset);
+ int32_t nm_v2_batch_draw_primitives_indirect(NmV2CommandBatch *batch, uint32_t prim_type,
+                                              uint64_t ind_id, uint32_t ind_gen,
+                                              uint16_t ind_kind, uint16_t ind_flags,
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 350f11a..b24dc1d 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -287,6 +287,16 @@ impl PlanArenas {
+     }
+ }
+ 
++/// Layout of an indirect command buffer that shaders write (cpp/air-to-nir/src/draw_slots.h).
++pub const DRAW_SLOTS_HEADER_BYTES: u64 = 256;
++pub const DRAW_SLOT_BYTES: u32 = 128;
++
++/// Where `{location, length}` of the commands to run lies, if a buffer says it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct SlotRange {
++    pub range: Option<(NmResourceToken, u64)>,
++}
++
+ /// One recorded encoder command. `Copy` and small: variable-length or large payloads live in the
+ /// owning plan's `PlanArenas` and are referenced by index / `ArenaRange`.
+ #[derive(Debug, Clone, Copy)]
+@@ -398,6 +408,8 @@ enum PlannedOp {
+         indirect_offset: u64,
+         draw_count: u32,
+         stride: u32,
++        /// `indirect_buffer` is an indirect command buffer that a shader has written (draw_slots.h).
++        slots: Option<SlotRange>,
+     },
+     DrawIndexedPrimitivesIndirect {
+         prim_type: PrimitiveType,
+@@ -1785,6 +1797,41 @@ impl CommandPlan {
+             indirect_offset,
+             draw_count,
+             stride,
++            slots: None,
++        });
++        Ok(())
++    }
++
++    /// Runs `count` commands that a shader has put into an indirect command buffer: a header, then slots of 128 bytes
++    /// (cpp/air-to-nir/src/draw_slots.h). With `range`, `{location, length}` there says which of them count.
++    pub fn draw_slots(
++        &mut self,
++        commands: NmResourceToken,
++        first: u32,
++        count: u32,
++        range: Option<(NmResourceToken, u64)>,
++    ) -> Result<(), PlanError> {
++        if self.active_pass_id == 0 {
++            return Err(PlanError::PassNotOpen);
++        }
++        if count == 0 || range.is_some_and(|(_, at)| (at & 3) != 0) {
++            return Err(EmitStatus::InvalidAlignment.into());
++        }
++        // With a range, the command processor calculates in the header.
++        self.explicit_leases.add(
++            commands,
++            if range.is_some() { ACCESS_READ | ACCESS_WRITE } else { ACCESS_READ },
++        );
++        if let Some((buffer, _)) = range {
++            self.explicit_leases.add(buffer, ACCESS_READ);
++        }
++        self.ops.push(PlannedOp::DrawPrimitivesIndirect {
++            prim_type: PrimitiveType::TriangleList,
++            indirect_buffer: commands,
++            indirect_offset: DRAW_SLOTS_HEADER_BYTES + u64::from(first) * u64::from(DRAW_SLOT_BYTES),
++            draw_count: count,
++            stride: DRAW_SLOT_BYTES,
++            slots: Some(SlotRange { range }),
+         });
+         Ok(())
+     }
+@@ -4972,6 +5019,7 @@ impl CommandPlan {
+                     indirect_offset,
+                     draw_count,
+                     stride,
++                    slots,
+                 } => {
+                     let ind_idx = ensure_res(indirect_buffer, &mut resources, res_index_by_id)?;
+                     let ind_desc = resources[ind_idx as usize];
+@@ -4984,7 +5032,7 @@ impl CommandPlan {
+                     // C1-P1.3: exact indirect span is (draw_count - 1) * stride + 16B record.
+                     let total_bytes = u64::from(draw_count - 1)
+                         .checked_mul(u64::from(stride))
+-                        .and_then(|v| v.checked_add(16))
++                        .and_then(|v| v.checked_add(if slots.is_some() { u64::from(stride) } else { 16 }))
+                         .ok_or(EmitStatus::BoundsOverflow)?;
+                     let end = indirect_offset
+                         .checked_add(total_bytes)
+@@ -5006,6 +5054,24 @@ impl CommandPlan {
+                         stage_mask::VERTEX,
+                         ACCESS_READ,
+                     );
++                    let mut range_va = 0u64;
++                    if let Some(SlotRange { range: Some((range_buffer, range_offset)) }) = slots {
++                        let range_idx = ensure_res(range_buffer, &mut resources, res_index_by_id)?;
++                        let range_desc = resources[range_idx as usize];
++                        if range_offset.checked_add(8).is_none_or(|end| end > range_desc.gpu_addr.size_bytes) {
++                            return Err(EmitStatus::BoundsOverflow.into());
++                        }
++                        range_va = range_desc.gpu_addr.va + range_offset;
++                        emit_barrier_if_needed(
++                            hazards,
++                            &mut commands,
++                            cur_pass_id,
++                            cur_pass_unsplittable,
++                            range_buffer,
++                            stage_mask::VERTEX,
++                            ACCESS_READ,
++                        );
++                    }
+                     let cmd_idx = commands.len() as u32;
+                     commands.push(NmCommandRecord {
+                         opcode: CommandOpcode::DrawPrimitivesIndirect as u16,
+@@ -5018,9 +5084,9 @@ impl CommandPlan {
+                         inline_args: [
+                             ind_va,
+                             u64::from(prim_type as u32) | (u64::from(draw_count) << 32),
+-                            u64::from(stride),
+-                            0,
+-                            0,
++                            u64::from(stride) | (u64::from(slots.is_some()) << 32),
++                            range_va,
++                            if range_va != 0 { ind_desc.gpu_addr.va } else { 0 },
+                         ],
+                     });
+                     relocs.push(NmRelocEntry {
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index a05c182..f3d87ac 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -5648,6 +5648,41 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_indirect_ex2(
+     })
+ }
+ 
++/// Runs commands that a shader has put into an indirect command buffer. `range_id` 0: all of `first .. first + count`;
++/// otherwise `{location, length}` at `range_offset` says which of the `count` commands from 0 on.
++#[unsafe(no_mangle)]
++#[allow(clippy::too_many_arguments)]
++pub extern "C" fn nm_v2_batch_draw_slots(
++    batch: *mut NmV2CommandBatch,
++    icb_id: u64,
++    icb_gen: u32,
++    icb_kind: u16,
++    icb_flags: u16,
++    first: u32,
++    count: u32,
++    range_id: u64,
++    range_gen: u32,
++    range_kind: u16,
++    range_flags: u16,
++    range_offset: u64,
++) -> i32 {
++    guard_ffi(|| {
++        if batch.is_null() || icb_id == 0 {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let b = unsafe { &*batch };
++        let Ok(mut p) = b.plan.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let range = (range_id != 0)
++            .then(|| (token_from_raw(range_id, range_gen, range_kind, range_flags), range_offset));
++        match p.draw_slots(token_from_raw(icb_id, icb_gen, icb_kind, icb_flags), first, count, range) {
++            Ok(()) => NM_V2_OK,
++            Err(_) => NM_V2_ERR_PLAN,
++        }
++    })
++}
++
+ #[unsafe(no_mangle)]
+ #[allow(clippy::too_many_arguments)]
+ pub extern "C" fn nm_v2_batch_draw_primitives_indirect(
