@@ -24,6 +24,10 @@ While the function returned true the thread requested the ordinary all-core mask
 
 The reference was the first `metal open` for `loginwindow`. Adjacent CPU uptime reports bracket each event. The samples are about ten seconds apart and use the busiest core per cluster. A process opening Metal does not say when its window accepted input. The owner reported a quicker login. The GPU counts show very different workloads, so the timing difference cannot be attributed to scheduling alone. A repeat should alternate both builds, match app restoration and starting temperature, and measure time to the first successful interaction.
 
+## A later wake on the assisted build
+
+The owner unlocked the tablet and opened a web page after a 678.949 s sleep. The first two Wi-Fi heartbeats showed scanning, then connected. A successful watchdog ping followed the exit and there were no power notification timeouts in that observation. The startup window had already ended before sleep. This does not establish a fix for the two longer stalls in the [wake observations](https://github.com/PolCPP/unixnu-y700-gen3/pull/19).
+
 ## Host check
 
 Run from the repository root with a C++17 compiler.
